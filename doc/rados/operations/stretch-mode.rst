@@ -4,6 +4,10 @@
 Stretch Clusters
 ================
 
+.. meta::
+   :description: Set up a two-zone stretch cluster in stretch mode, stretch pools with num_zones, place the tiebreaker Monitor, upgrade from earlier releases, troubleshoot, and disable stretch mode.
+   :ceph-page-type: procedure
+
 A stretch cluster is a method of implementing synchronous mirroring of data
 between two zones (usually data centers). One Ceph cluster spans both zones,
 and while both are up, each write is stored in both zones before it is
@@ -780,8 +784,10 @@ A Command to Stretch a Pool or the Cluster Is Refused
      - Individual stretch pools and stretched pools cannot be combined
      - Revert them with ``ceph osd pool stretch unset`` first
    * - The number of zones
-     - The CRUSH map does not have exactly two zones that hold OSDs
-     - Give OSDs to two zones only; the tiebreaker's site holds none
+     - The CRUSH map does not have exactly two buckets of the zone type,
+       counting empty ones
+     - Give OSDs to two zones only, and remove any other bucket of that type,
+       such as one for the tiebreaker's site
 
 PGs Stop Serving I/O
 --------------------

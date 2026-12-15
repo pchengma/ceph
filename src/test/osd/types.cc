@@ -19,6 +19,7 @@
 #include "include/types.h"
 #include "osd/osd_types.h"
 #include "osd/OSDMap.h"
+#include "common/ceph_releases.h"
 #include "crush/crush.h"
 #include "gtest/gtest.h"
 #include "include/coredumpctl.h"
@@ -209,6 +210,46 @@ TEST_F(PgPoolStretchEncodingTest, OlderFeaturesEncodeBeforeVersion35) {
   EXPECT_EQ(34u, encoded_struct_v(make_stretch_pool(2, 2, 1), older_features));
   EXPECT_EQ(32u, encoded_struct_v(make_stretch_pool(2, 2, 1),
                                   older_features & ~CEPH_FEATURE_SERVER_UMBRELLA));
+}
+
+// Test a client of an earlier release that has OSD_STRETCH_ZONES, such as a
+// kernel that can follow a pool migration, gets the full format, and one
+// without the bit gets its release's
+TEST_F(PgPoolStretchEncodingTest, EarlierReleaseWithTheBitEncodesVersion35) {
+  // an umbrella client: everything but vampire's bits
+  const uint64_t umbrella = CEPH_FEATURES_ALL & ~CEPH_FEATURE_SERVER_VAMPIRE &
+    ~CEPH_FEATURE_OSD_STRETCH_ZONES;
+  ASSERT_FALSE(HAVE_FEATURE(umbrella, OSD_STRETCH_ZONES));
+  ASSERT_FALSE(HAVE_FEATURE(umbrella, SERVER_VAMPIRE));
+  EXPECT_EQ(33u, encoded_struct_v(make_stretch_pool(2, 2, 1), umbrella));
+  const uint64_t with_bit = umbrella | CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+  EXPECT_EQ(35u, encoded_struct_v(make_stretch_pool(2, 2, 1), with_bit));
+  // a kernel of the Nautilus era that gains the bit (with its incarnation
+  // bits, Octopus's among them) and no release bit after it
+  const uint64_t nautilus = umbrella & ~CEPH_FEATURE_SERVER_OCTOPUS &
+    ~CEPH_FEATURE_SERVER_PACIFIC & ~CEPH_FEATURE_SERVER_QUINCY &
+    ~CEPH_FEATURE_SERVER_REEF & ~CEPH_FEATURE_SERVER_SQUID &
+    ~CEPH_FEATURE_SERVER_TENTACLE & ~CEPH_FEATURE_SERVER_UMBRELLA;
+  EXPECT_GT(33u, encoded_struct_v(make_stretch_pool(2, 2, 1), nautilus));
+  const uint64_t kernel = nautilus | CEPH_FEATUREMASK_OSD_STRETCH_ZONES;
+  EXPECT_EQ(35u, encoded_struct_v(make_stretch_pool(2, 2, 1), kernel));
+  const pg_pool_t k = round_trip(make_stretch_pool(2, 2, 1), kernel);
+  EXPECT_EQ(2u, k.get_num_zones());
+  EXPECT_EQ(2u, k.get_replica());
+  // and it is told that the pool takes direct reads, which earlier formats
+  // hide from clients of earlier releases
+  pg_pool_t direct = make_stretch_pool(2, 2, 1);
+  direct.set_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS);
+  EXPECT_TRUE(round_trip(direct, kernel).has_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS));
+  EXPECT_FALSE(round_trip(direct, nautilus).has_flag(pg_pool_t::FLAG_CLIENT_SPLIT_READS));
+  pg_pool_t in = make_stretch_pool(2, 2, 1);
+  in.migration_src = 4;
+  in.migration_root = 4;
+  const pg_pool_t out = round_trip(in, with_bit);
+  EXPECT_EQ(2u, out.get_num_zones());
+  EXPECT_EQ(2u, out.get_replica());
+  EXPECT_EQ(in.migration_src, out.migration_src);
+  EXPECT_EQ(in.migration_root, out.migration_root);
 }
 
 // Test a peer without OSD_STRETCH_ZONES keeps a pool's migration
@@ -3345,6 +3386,20 @@ TEST(MOSDOpReply, core_hint_roundtrip)
   EXPECT_EQ(fmt::format("{}", *decoded->get_core_hint()), "core 3 port 6810");
 }
 
+// the core is a uint16_t, as the port is: no more cores than ports
+TEST(MOSDOpReply, core_hint_encoding)
+{
+  const osd_core_hint_t hint{65535, 6810};
+  ceph::buffer::list bl;
+  encode(hint, bl);
+  // the ENCODE_START header (6 bytes), then the core and the port
+  EXPECT_EQ(bl.length(), 6u + 2u + 2u);
+  osd_core_hint_t decoded;
+  auto p = bl.cbegin();
+  decode(decoded, p);
+  EXPECT_EQ(decoded, hint);
+}
+
 // the hint is optional: a v9 reply may name none
 TEST(MOSDOpReply, no_core_hint)
 {
@@ -3364,6 +3419,25 @@ TEST(MOSDOpReply, core_hint_regardless_of_features)
   EXPECT_EQ(decoded->get_header().version, 9);
   ASSERT_TRUE(decoded->get_core_hint().has_value());
   EXPECT_EQ(*decoded->get_core_hint(), (osd_core_hint_t{3, 6810}));
+}
+
+// a peer without NEW_OSDOPREPLY_ENCODING gets a v6 reply: the trailing hint
+// is there, but it is not part of v6, and is not decoded
+TEST(MOSDOpReply, v6_reply_ignores_the_hint)
+{
+  auto reply = ceph::make_message<MOSDOpReply>();
+  reply->set_tid(42);
+  reply->set_result(-2);
+  reply->set_reply_versions(eversion_t(5, 7), 7);
+  reply->set_core_hint(osd_core_hint_t{3, 6810});
+  auto decoded = reply_roundtrip(
+    reply, CEPH_FEATURES_ALL & ~CEPH_FEATURE_NEW_OSDOPREPLY_ENCODING);
+  EXPECT_EQ(decoded->get_header().version, 6);
+  EXPECT_EQ(decoded->get_tid(), 42u);
+  EXPECT_EQ(decoded->get_result(), -2);
+  EXPECT_EQ(decoded->get_replay_version(), eversion_t(5, 7));
+  EXPECT_EQ(decoded->get_user_version(), 7u);
+  EXPECT_FALSE(decoded->get_core_hint().has_value());
 }
 
 // a v8 decoder reads a v9 reply: all of it but the trailing hint

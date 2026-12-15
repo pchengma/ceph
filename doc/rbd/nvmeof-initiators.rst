@@ -4,9 +4,13 @@
  Configuring the NVMe-oF Initiators 
 ====================================
 
-- `NVMe/TCP Initiator for Linux <../nvmeof-initiator-linux>`_
+.. meta::
+   :description: Choose the setup page for your NVMe-oF initiator: Linux or VMware ESX.
+   :ceph-page-type: assembly
 
-- `NVMe/TCP Initiator for VMware ESX <../nvmeof-initiator-esx>`_
+- :doc:`nvmeof-initiator-linux`
+
+- :doc:`nvmeof-initiator-esx`
 
 .. toctree::
   :maxdepth: 1

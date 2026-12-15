@@ -2,6 +2,10 @@
 NVMe/TCP Initiator for VMware ESX
 ---------------------------------
 
+.. meta::
+   :description: Enable NVMe/TCP on a VMware ESXi host, discover and connect to the Ceph NVMe-oF gateway subsystem with esxcli, and verify that its namespaces appear as devices.
+   :ceph-page-type: procedure
+
 Prerequisites
 =============
 
@@ -19,15 +23,15 @@ The following instructions will use the default vSphere web client and esxcli.
 
    .. prompt:: bash #
     
-      esxcli nvme fabric enable --protocol TCP --device vmnicN
+      esxcli nvme fabrics enable --protocol TCP --device vmnicN
 
    Replace ``N`` with the number of the NIC.
 
-2. Tag a VMKernel NIC to permit NVMe/TCP traffic:
+2. Tag a VMkernel NIC to permit NVMe/TCP traffic:
 
    .. prompt:: bash #
     
-      esxcli network uip interface tag add --interface-nme vmkN --tagname NVMeTCP
+      esxcli network ip interface tag add --interface-name vmkN --tagname NVMeTCP
 
    Replace ``N`` with the ID of the VMkernel.
 
@@ -43,15 +47,16 @@ The following instructions will use the default vSphere web client and esxcli.
     
        .. prompt:: bash #
         
-          esxcli nvme fabric discover -a NVME_TCP_ADAPTER -i GATEWAY_IP -p 4420
+          esxcli nvme fabrics discover -a NVME_TCP_ADAPTER -i GATEWAY_IP -p 8009
     
-    #. Connect to NVME-oF gateway subsystem:
+    #. Connect to NVMe-oF gateway subsystem:
     
        .. prompt:: bash #
           
           esxcli nvme fabrics discover -a NVME_TCP_ADAPTER -i GATEWAY_IP -p 8009 -c
 
-         - This command discovers the NVMe-oF gateways in the gateway group and then connects to the gateways providing multipath access 
+       - This command discovers the NVMe-oF gateways in the gateway group,
+         then connects to them, providing multipath access.
 
     #. List the NVMe/TCP controllers:
     
@@ -69,4 +74,4 @@ The following instructions will use the default vSphere web client and esxcli.
 
     #. From the vSphere client go to the ESXi host.
     #. On the Storage page go to the Devices tab.
-    #. Verify that the NVME/TCP disks are listed in the table.
+    #. Verify that the NVMe/TCP devices are listed in the table.

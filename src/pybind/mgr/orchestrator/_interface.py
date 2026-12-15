@@ -534,6 +534,13 @@ class Orchestrator(object):
         """
         raise NotImplementedError()
 
+    def get_last_success_specs(self) -> OrchResult[Dict[str, ServiceSpec]]:
+        """
+        Return, by service name, the last spec of each service that was
+        applied without an error being reported.
+        """
+        raise NotImplementedError()
+
     def list_daemons(self, service_name: Optional[str] = None, daemon_type: Optional[str] = None, daemon_id: Optional[str] = None, host: Optional[str] = None, refresh: bool = False) -> OrchResult[List['DaemonDescription']]:
         """
         Describe a daemon (of any kind) that is already configured in
@@ -659,6 +666,7 @@ class Orchestrator(object):
             'pushgateway': self.apply_pushgateway,
             'rbd-mirror': self.apply_rbd_mirror,
             'rgw': self.apply_rgw,
+            'rgw-gap-list': self.apply_rgw_gap_list,
             'ingress': self.apply_ingress,
             'snmp-gateway': self.apply_snmp_gateway,
             'host': self.add_host,
@@ -896,6 +904,9 @@ class Orchestrator(object):
         """remove prometheus remote write url and allowed metrics for multi-cluster"""
         raise NotImplementedError()
 
+    def show_agent_config(self) -> OrchResult[Dict[str, str]]:
+        raise NotImplementedError()
+
     def get_alertmanager_access_info(self) -> OrchResult[Dict[str, str]]:
         """get alertmanager access information"""
         raise NotImplementedError()
@@ -922,6 +933,10 @@ class Orchestrator(object):
 
     def apply_pushgateway(self, spec: ServiceSpec) -> OrchResult[str]:
         """Update existing a pushgateway daemon(s)"""
+        raise NotImplementedError()
+
+    def apply_rgw_gap_list(self, spec: ServiceSpec) -> OrchResult[str]:
+        """Update existing rgw-gap-list daemon(s)"""
         raise NotImplementedError()
 
     def apply_crash(self, spec: ServiceSpec) -> OrchResult[str]:
@@ -1059,14 +1074,13 @@ def daemon_type_to_service(dtype: str) -> str:
         'pushgateway': 'pushgateway',
         'crash': 'crash',
         'crashcollector': 'crash',  # Specific Rook Daemon
+        'rgw-gap-list': 'rgw-gap-list',
         'container': 'container',
         'agent': 'agent',
         'node-proxy': 'node-proxy',
         'snmp-gateway': 'snmp-gateway',
         'elasticsearch': 'elasticsearch',
-        'jaeger-agent': 'jaeger-agent',
-        'jaeger-collector': 'jaeger-collector',
-        'jaeger-query': 'jaeger-query',
+        'jaeger': 'jaeger',
         'smb': 'smb',
     }
     return mapping[dtype]
@@ -1097,15 +1111,14 @@ def service_to_daemon_types(stype: str) -> List[str]:
         'node-exporter': ['node-exporter'],
         'ceph-exporter': ['ceph-exporter'],
         'crash': ['crash'],
+        'rgw-gap-list': ['rgw-gap-list'],
         'container': ['container'],
         'agent': ['agent'],
         'node-proxy': ['node-proxy'],
         'snmp-gateway': ['snmp-gateway'],
         'elasticsearch': ['elasticsearch'],
-        'jaeger-agent': ['jaeger-agent'],
-        'jaeger-collector': ['jaeger-collector'],
-        'jaeger-query': ['jaeger-query'],
-        'jaeger-tracing': ['elasticsearch', 'jaeger-query', 'jaeger-collector', 'jaeger-agent'],
+        'jaeger': ['jaeger'],
+        'jaeger-tracing': ['elasticsearch', 'jaeger'],
         'smb': ['smb'],
     }
     return mapping[stype]

@@ -1296,7 +1296,7 @@ int DaemonServer::_populate_crush_bucket_osds(
       *ss << os.str();
     }
     dout(20) << os.str() << dendl;
-    return -EINVAL;
+    return -ENOTSUP;
   }
   dout(20) << "bucket type of parent " << item_name << " is "
              << bucket_type_str << dendl;
@@ -3085,6 +3085,10 @@ bool DaemonServer::_handle_command(
       cmdctx->reply(r, ss);
     } else if (to_str.size() && !to.parse(to_str)) {
       ss << "unable to parse datetime '" << to_str << "'";
+      r = -EINVAL;
+      cmdctx->reply(r, ss);
+    } else if (to != utime_t() && from > to) {
+      ss << "'from' time " << from << " is after 'to' time " << to;
       r = -EINVAL;
       cmdctx->reply(r, ss);
     } else {

@@ -6,7 +6,7 @@ import ipaddress
 import logging
 import re
 import shlex
-from collections import defaultdict
+from collections import Counter, defaultdict
 from configparser import ConfigParser
 from contextlib import contextmanager
 from functools import wraps
@@ -29,7 +29,7 @@ from ceph.deployment.tls_utils import (
 import string
 from typing import List, Dict, Optional, Callable, Tuple, TypeVar, \
     Any, Set, TYPE_CHECKING, cast, NamedTuple, Sequence, \
-    Awaitable, Iterator
+    Awaitable, Iterator, Union
 
 import datetime
 import os
@@ -44,6 +44,7 @@ from ceph.deployment.drive_group import DriveGroupSpec, OSDType
 from ceph.deployment.hostspec import normalize_hostname
 from ceph.deployment.service_spec import (
     ServiceSpec,
+    TracingSpec,
     PlacementSpec,
     HostPlacementSpec,
     IngressSpec,
@@ -60,6 +61,7 @@ from cephadm.serve import CephadmServe
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
 from cephadm.http_server import CephadmHttpServer
 from cephadm.agent import CephadmAgentHelpers
+from cephadm.agent_metrics import AgentMetadataStats
 from cephadm.services.service_registry import service_registry
 from .utils import build_ceph_volume_cmd
 
@@ -150,6 +152,16 @@ DEFAULT_IMAGE = 'quay.io/ceph/ceph'
 # Pool type constants from include/rados.h / pg_pool_t (CEPH_PG_TYPE_*)
 CEPH_POOL_TYPE_REPLICATED = 1
 CEPH_POOL_TYPE_ERASURE = 3
+
+
+class HostCheckResult(NamedTuple):
+    """check-host result of a host to add, kept by _check_hosts() for _add_host()."""
+    # resolved address of the host
+    addr: str = ''
+    # check-host completed, and a check failed
+    failed: Optional[OrchestratorError] = None
+    # the address could not be resolved, or check-host did not complete
+    error: Optional[BaseException] = None
 
 
 def host_exists(hostname_position: int = 1) -> Callable:
@@ -386,6 +398,16 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             desc='Enable or disable cephadm configuration analysis'
         ),
         Option(
+            'check_mtu_on_host_add',
+            type='bool',
+            default=False,
+            desc='Check for an MTU mismatch when a host is added',
+            long_desc='When enabled, adding a host sends a don\'t-fragment ping, '
+            'sized to the NIC MTU, from the active mgr host to the new host, '
+            'and warns when it fails. The check takes a few seconds per host, '
+            'and runs for each new host one after the other.'
+        ),
+        Option(
             'default_registry',
             type='str',
             default='quay.io',
@@ -422,9 +444,27 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         ),
         Option(
             'agent_refresh_rate',
-            type='secs',
-            default=20,
-            desc='How often the agent on each host will gather and send metadata'
+            type='int',
+            default=-1,
+            desc='How often each agent sends metadata. Use -1 to auto-adjust based on cluster size.'
+        ),
+        Option(
+            'agent_avg_concurrency',
+            type='int',
+            default=-1,
+            desc='Target average number of agents sending per second. Used to compute jitter window. Set -1 for auto.'
+        ),
+        Option(
+            'agent_initial_startup_delay_max',
+            type='int',
+            default=-1,
+            desc='Max random startup delay (sec) before agent start sending metadata. Set to -1 for auto (default), or 0 to disable.'
+        ),
+        Option(
+            'agent_jitter_seconds',
+            type='int',
+            default=-1,
+            desc='Max random delay before agent sends metadata; set -1 for auto (default), 0 to disable'
         ),
         Option(
             'agent_starting_port',
@@ -433,10 +473,28 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             desc='The first TCP port the agent will try to bind to. Up to 1000 subsequent ports will be attempted if this port cannot be bound'
         ),
         Option(
+            'agent_metadata_compresion_enabled',
+            type='bool',
+            default=False,
+            desc='Enable compression of metadata sent from agent to reduce payload size'
+        ),
+        Option(
             'agent_down_multiplier',
             type='float',
             default=3.0,
             desc='Multiplied by agent refresh rate to calculate how long agent must not report before being marked down'
+        ),
+        Option(
+            'agent_drop_stale_reports',
+            type='bool',
+            default=True,
+            level=OptionLevel.DEV,
+            desc='Drop agent metadata reports the agent has stopped waiting for, without processing them',
+            long_desc='A report is dropped when it is older than the agent report '
+                      'timeout (see "ceph orch agent show-config") plus a margin for '
+                      'clock skew, and other requests are queued at the agent endpoint. '
+                      'The agent sends a full report again on its next cycle. A dropped '
+                      'report does not count as a sign of life from the agent.'
         ),
         Option(
             'hw_monitoring',
@@ -473,6 +531,29 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             'daemons are batched by whole services instead, because restarting one nfs '
             'daemon puts the rest of its service into a grace period, so a pass may '
             'exceed this value when a single nfs service is larger than it.'
+        ),
+        Option(
+            'upgrade_prepull_image',
+            type='bool',
+            default=False,
+            desc='Pre-pull the upgrade target image to in-scope hosts from the '
+                 'cluster registry before any daemon is upgraded. Requires '
+                 'registry reachability from hosts.',
+        ),
+        Option(
+            'upgrade_prepull_max_parallel',
+            type='int',
+            default=8,
+            desc='Maximum number of hosts pulling the upgrade image in parallel '
+                 'when upgrade_prepull_image is true.',
+        ),
+        Option(
+            'upgrade_prepull_timeout',
+            type='int',
+            default=7200,
+            desc='Timeout in seconds for each cephadm image pull while '
+                 'upgrade_prepull_image is true. Multi-GB images on slow '
+                 'links may need a higher value.',
         ),
         Option(
             'pg_autoscale_during_upgrade',
@@ -550,6 +631,17 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             default=15 * 60,
             desc='Default timeout applied to cephadm commands run directly on '
             'the host (in seconds)'
+        ),
+        Option(
+            'max_parallel_host_checks',
+            type='int',
+            default=10,
+            min=1,
+            desc='Maximum number of hosts checked at the same time when a spec '
+            'adds several hosts',
+            long_desc='Adding a host runs "cephadm check-host" on it over SSH. '
+            'When a spec applied with "ceph orch apply -i" adds several hosts, '
+            'up to this many of those checks run at the same time.'
         ),
         Option(
             'ssh_keepalive_interval',
@@ -692,9 +784,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.container_image_oauth2_proxy = ''
             self.container_image_pushgateway = ''
             self.container_image_elasticsearch = ''
-            self.container_image_jaeger_agent = ''
-            self.container_image_jaeger_collector = ''
-            self.container_image_jaeger_query = ''
+            self.container_image_jaeger = ''
             self.container_image_samba = ''
             self.container_image_samba_metrics = ''
             self.warn_on_stray_hosts = True
@@ -714,6 +804,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.registry_insecure: bool = False
             self.use_repo_digest = True
             self.config_checks_enabled = False
+            self.check_mtu_on_host_add = False
             self.default_registry = ''
             self.autotune_memory_target_ratio = 0.0
             self.autotune_interval = 0
@@ -729,8 +820,13 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.ssh_cert: Optional[str] = None
             self.use_agent = False
             self.agent_refresh_rate = 0
+            self.agent_avg_concurrency = 0
+            self.agent_initial_startup_delay_max = 0
+            self.agent_jitter_seconds = 0
             self.agent_down_multiplier = 0.0
+            self.agent_drop_stale_reports = True
             self.agent_starting_port = 0
+            self.agent_metadata_compresion_enabled = True
             self.hw_monitoring = False
             self.hw_monitoring_vendor = 'generic'
             self.service_discovery_port = 0
@@ -739,11 +835,15 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             self.max_osd_draining_count = 10
             self.max_parallel_osd_upgrades = 16
             self.max_gateway_upgrades_per_pass = 16
+            self.upgrade_prepull_image = False
+            self.upgrade_prepull_max_parallel = 8
+            self.upgrade_prepull_timeout = 7200
             self.device_enhanced_scan = False
             self.inventory_list_all = False
             self.cgroups_split = True
             self.log_refresh_metadata = False
             self.default_cephadm_command_timeout = 0
+            self.max_parallel_host_checks = 10
             self.cephadm_log_destination = ''
             self.oob_default_addr = ''
             self.ceph_volume_log_level = 'info'
@@ -842,6 +942,10 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         self.need_connect_dashboard_rgw = False
 
         self.config_checker = CephadmConfigChecks(self)
+
+        # In-memory diagnostics for the cephadm-agent HTTP/persistence path.
+        # These stats are intentionally process-local and reset on mgr restart/failover.
+        self.agent_metadata_stats = AgentMetadataStats(self.log)
 
         self.http_server = CephadmHttpServer(self)
         self.http_server.start()
@@ -980,6 +1084,10 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
                 self.log.info(f'Found default timeout set to {timeout}. Instead trying minimum of 60.')
                 timeout = 60
         return self.event_loop.get_result(coro, timeout)
+
+    def _any_inventory_host(self) -> Optional[str]:
+        """Return an arbitrary inventory host (the first one), or None."""
+        return next(iter(self.inventory.keys()), None)
 
     def update_host_timeout_error(self, host: str, remove: bool = False) -> None:
         if 'CEPHADM_HOST_TIMEOUT_ERROR' in self.health_checks:
@@ -1140,7 +1248,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             'mon', 'crash', 'ceph-exporter', 'node-proxy',
             'prometheus', 'node-exporter', 'grafana', 'alertmanager',
             'container', 'agent', 'snmp-gateway', 'loki', 'promtail', 'alloy',
-            'elasticsearch', 'jaeger-collector', 'jaeger-agent', 'jaeger-query', 'mgmt-gateway', 'oauth2-proxy'
+            'elasticsearch', 'jaeger', 'mgmt-gateway', 'oauth2-proxy'
         ]
         if forcename:
             if len([d for d in existing if d.daemon_id == forcename]):
@@ -1492,6 +1600,33 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
             return HandleCommandResult(stdout=ssh_config)
         return HandleCommandResult(stdout=get_default_ssh_config())
 
+    @CephadmCLICommand.Read('cephadm agent-stats')
+    def _agent_stats(self, format: Format = Format.plain) -> HandleCommandResult:
+        """Show in-memory cephadm-agent request and persistence diagnostics."""
+        if format not in [Format.plain, Format.json, Format.json_pretty]:
+            return HandleCommandResult(
+                retval=1,
+                stderr='Requested format is not supported for cephadm agent stats',
+            )
+
+        mgr_name = f'mgr.{self.get_mgr_id()}'
+        if format == Format.plain:
+            return HandleCommandResult(
+                stdout=self.agent_metadata_stats.format_plain(mgr_name)
+            )
+
+        stats = self.agent_metadata_stats.snapshot(mgr_name)
+        return HandleCommandResult(
+            stdout=json.dumps(stats, indent=2 if format == Format.json_pretty else None,
+                              sort_keys=True) + '\n'
+        )
+
+    @CephadmCLICommand.Write('cephadm agent-stats reset')
+    def _agent_stats_reset(self) -> HandleCommandResult:
+        """Reset in-memory cephadm-agent diagnostics."""
+        self.agent_metadata_stats.reset()
+        return HandleCommandResult(stdout='cephadm agent stats reset\n')
+
     @CephadmCLICommand.Write('cephadm generate-key')
     def _generate_key(self) -> Tuple[int, str, str]:
         """
@@ -1706,11 +1841,14 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
     def check_host(self, host: str, addr: Optional[str] = None) -> Tuple[int, str, str]:
         """Check whether we can access and manage a remote host"""
         try:
-            with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
-                out, err, code = self.wait_async(
-                    CephadmServe(self)._run_cephadm(
-                        host, cephadmNoImage, 'check-host', ['--expect-hostname', host],
-                        addr=addr, error_ok=True, no_fsid=True))
+            try:
+                with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
+                    out, err, code = self.wait_async(
+                        CephadmServe(self)._run_cephadm(
+                            host, cephadmNoImage, 'check-host', ['--expect-hostname', host],
+                            addr=addr, error_ok=True, no_fsid=True))
+            finally:
+                self._close_unmanaged_host_con(host)
             if code:
                 return 1, '', ('check-host failed:\n' + '\n'.join(err))
         except ssh.HostConnectionError as e:
@@ -1734,11 +1872,14 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         'cephadm prepare-host')
     def _prepare_host(self, host: str, addr: Optional[str] = None) -> Tuple[int, str, str]:
         """Prepare a remote host for use with cephadm"""
-        with self.async_timeout_handler(host, 'cephadm prepare-host'):
-            out, err, code = self.wait_async(
-                CephadmServe(self)._run_cephadm(
-                    host, cephadmNoImage, 'prepare-host', ['--expect-hostname', host],
-                    addr=addr, error_ok=True, no_fsid=True))
+        try:
+            with self.async_timeout_handler(host, 'cephadm prepare-host'):
+                out, err, code = self.wait_async(
+                    CephadmServe(self)._run_cephadm(
+                        host, cephadmNoImage, 'prepare-host', ['--expect-hostname', host],
+                        addr=addr, error_ok=True, no_fsid=True))
+        finally:
+            self._close_unmanaged_host_con(host)
         if code:
             return 1, '', ('prepare-host failed:\n' + '\n'.join(err))
         # if we have an outstanding health alert for this host, give the
@@ -2217,9 +2358,7 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
                 'elasticsearch': self.container_image_elasticsearch,
                 'grafana': self.container_image_grafana,
                 'haproxy': self.container_image_haproxy,
-                'jaeger-agent': self.container_image_jaeger_agent,
-                'jaeger-collector': self.container_image_jaeger_collector,
-                'jaeger-query': self.container_image_jaeger_query,
+                'jaeger': self.container_image_jaeger,
                 'keepalived': self.container_image_keepalived,
                 'loki': self.container_image_loki,
                 'node-exporter': self.container_image_node_exporter,
@@ -2247,6 +2386,138 @@ class CephadmOrchestrator(orchestrator.Orchestrator, MgrModule):
         return image
 
     def _check_valid_addr(self, host: str, addr: str) -> str:
+        ip_addr = self._resolve_host_addr(host, addr)
+        try:
+            with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
+                failed = self.wait_async(self._check_host(host, addr))
+        except ssh.HostConnectionError as e:
+            raise OrchestratorError(str(e))
+        # outside async_timeout_handler(): check-host completed, so a timeout
+        # warning for the host is cleared even if a check failed
+        if failed:
+            raise failed
+        return ip_addr
+
+    async def _check_host(self, host: str, addr: str) -> Optional[OrchestratorError]:
+        """Run 'cephadm check-host' on a host to add.
+
+        Returns the error to report when a check failed, None when all
+        passed. Raises only when check-host did not complete (connection
+        error, timeout).
+        """
+        out, err, code = await CephadmServe(self)._run_cephadm(
+            host, cephadmNoImage, 'check-host',
+            ['--expect-hostname', host],
+            addr=addr,
+            error_ok=True, no_fsid=True)
+        if code:
+            msg = 'check-host failed:\n' + '\n'.join(err)
+            # err will contain stdout and stderr, so we filter on the message text to
+            # only show the errors
+            errors = [_i.replace("ERROR: ", "") for _i in err if _i.startswith('ERROR')]
+            if errors:
+                msg = f'Host {host} ({addr}) failed check(s): {errors}'
+            return OrchestratorError(msg)
+        return None
+
+    def _check_hosts(self, specs: List[HostSpec]) -> Dict[str, HostCheckResult]:
+        """Run the checks of _check_valid_addr() for several hosts at once.
+
+        Adding a host waits for 'cephadm check-host' on it, so adding many
+        hosts one after the other keeps the orchestrator busy for the sum of
+        all those checks. Run the checks concurrently instead, at most
+        max_parallel_host_checks at a time, each with the usual timeout.
+
+        Returns, per hostname, the result of the check, for _add_host(),
+        which reports it as _check_valid_addr() would.
+        Invalid specs, hostnames that appear more than once and known hosts
+        re-added with a new address are left out, and checked by _add_host()
+        as before.
+        """
+        counts = Counter(spec.hostname for spec in specs)
+        results: Dict[str, HostCheckResult] = {}
+        to_check: Dict[str, Tuple[str, str]] = {}  # hostname -> (addr, resolved address)
+        for spec in specs:
+            if counts[spec.hostname] > 1:
+                continue
+            try:
+                HostSpec.validate(spec)
+            except Exception:
+                continue
+            # A known host re-added with a new address is checked by
+            # _add_host(), on its own. While its check runs, the connection to
+            # the new address is cached for the hostname, and other commands
+            # for the host, from the serve loop, reuse it although the
+            # inventory still has the old address. Checked on its own, that
+            # lasts for one check, as before. In the batch, it would last
+            # until every host is checked.
+            if spec.hostname in self.inventory and self.inventory.get_addr(spec.hostname) != spec.addr:
+                continue
+            try:
+                ip_addr = self._resolve_host_addr(spec.hostname, spec.addr)
+            except Exception as e:
+                results[spec.hostname] = HostCheckResult(error=e)
+                continue
+            to_check[spec.hostname] = (spec.addr, ip_addr)
+        if not to_check:
+            return results
+
+        timeout = max(self.default_cephadm_command_timeout, 60)
+        max_parallel = max(self.max_parallel_host_checks, 1)
+
+        async def _check_all() -> Sequence[Union[HostCheckResult, BaseException]]:
+            sem = asyncio.Semaphore(max_parallel)
+
+            async def _check_one(host: str, addr: str, ip_addr: str) -> HostCheckResult:
+                async with sem:
+                    failed = await asyncio.wait_for(self._check_host(host, addr), timeout)
+                # check-host completed, whether a check failed or not
+                return HostCheckResult(ip_addr, failed=failed)
+
+            # an exception in the results: check-host did not complete
+            return await asyncio.gather(
+                *(_check_one(host, addr, ip_addr) for host, (addr, ip_addr) in to_check.items()),
+                return_exceptions=True)
+
+        # Every check is bounded by its own timeout above, so wait for all of
+        # them without an overall one. Not wait_async(): it would apply
+        # default_cephadm_command_timeout to the whole batch.
+        outcomes = self.event_loop.get_result(_check_all(), None)
+        for (host, (_, ip_addr)), outcome in zip(to_check.items(), outcomes):
+            # _add_host() reports the result as _check_valid_addr() does, and
+            # only for the hosts apply() gets to.
+            if isinstance(outcome, HostCheckResult):
+                results[host] = outcome
+                if outcome.failed is None:
+                    continue
+            elif isinstance(outcome, asyncio.CancelledError):
+                results[host] = HostCheckResult(ip_addr, error=OrchestratorError(
+                    f'cephadm check-host on host {host} was cancelled'))
+            else:
+                results[host] = HostCheckResult(ip_addr, error=outcome)
+            # as in _add_host(): a failed check may have added the host to
+            # offline_hosts. Undo that now for hosts we never registered, as
+            # apply() may stop before reaching this host's _add_host().
+            if host not in self.inventory:
+                self.offline_hosts_remove(host)
+        return results
+
+    def _use_host_check(self, host: str, check: HostCheckResult) -> str:
+        """Return the address checked by _check_hosts(), or raise its error,
+        the way _check_valid_addr() does: a timeout raises the health warning,
+        a completed check-host clears it, even if a check failed."""
+        try:
+            with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
+                if check.error is not None:
+                    raise check.error
+        except ssh.HostConnectionError as e:
+            raise OrchestratorError(str(e))
+        if check.failed is not None:
+            raise check.failed
+        return check.addr
+
+    def _resolve_host_addr(self, host: str, addr: str) -> str:
+        """Resolve the address of a host to add, without connecting to it."""
         # make sure hostname is resolvable before trying to make a connection
         try:
             ip_addr = utils.resolve_ip(addr)
@@ -2278,24 +2549,53 @@ Then run the following:
             self.log.debug(
                 f'Received loopback address resolving ip for {host}: {ip_addr}. Falling back to previous address.')
             ip_addr = self.inventory.get_addr(host)
-        try:
-            with self.async_timeout_handler(host, f'cephadm check-host --expect-hostname {host}'):
-                out, err, code = self.wait_async(CephadmServe(self)._run_cephadm(
-                    host, cephadmNoImage, 'check-host',
-                    ['--expect-hostname', host],
-                    addr=addr,
-                    error_ok=True, no_fsid=True))
-            if code:
-                msg = 'check-host failed:\n' + '\n'.join(err)
-                # err will contain stdout and stderr, so we filter on the message text to
-                # only show the errors
-                errors = [_i.replace("ERROR: ", "") for _i in err if _i.startswith('ERROR')]
-                if errors:
-                    msg = f'Host {host} ({addr}) failed check(s): {errors}'
-                raise OrchestratorError(msg)
-        except ssh.HostConnectionError as e:
-            raise OrchestratorError(str(e))
         return ip_addr
+
+    def _check_host_mtu(self, hostname: str, addr: str) -> Optional[str]:
+        """Advisory MTU check: DF ping from the active mgr host to the new host.
+
+        Returns a warning string on mismatch or None on success/skip. Never
+        raises, so an upgrade does not break clusters where ICMP is filtered
+        or the path MTU differs.
+        """
+        ref_host = self.get_active_mgr().hostname
+        if not ref_host or ref_host == hostname or ref_host not in self.inventory:
+            return None
+        try:
+            with self.async_timeout_handler(ref_host, f'cephadm check-mtu --target-ip {addr}'):
+                out, err, code = self.wait_async(CephadmServe(self)._run_cephadm(
+                    ref_host, cephadmNoImage, 'check-mtu',
+                    ['--target-ip', addr],
+                    error_ok=True, no_fsid=True))
+        except Exception as e:
+            self.log.debug(f'MTU check from {ref_host} to {addr} not run: {e}')
+            return None
+        if code:
+            err_str = '; '.join(err) if err else ''
+            if 'MTU validation failed' in err_str:
+                msg = (f'MTU check from {ref_host} to {hostname} ({addr}) failed, '
+                       f'possible MTU mismatch: {err_str}')
+                self.log.warning(msg)
+                return msg
+            # Any other failure (route lookup, SSH, missing ping, etc.) means
+            # the probe didn't run — log at debug and skip.
+            self.log.debug('MTU check from %s to %s not run: %s',
+                           ref_host, addr, err_str or 'unknown error')
+        return None
+
+    def _maybe_check_host_mtu(self, spec: HostSpec, addr: str) -> Optional[str]:
+        """Run _check_host_mtu() for a host being added, when it applies.
+
+        Only when check_mtu_on_host_add is enabled, and only for new hosts
+        and hosts re-added with a new address; routine re-applies are
+        skipped to avoid two 3-packet pings per existing host. Returns the
+        warning to report, or None.
+        """
+        if not self.check_mtu_on_host_add:
+            return None
+        if spec.hostname in self.inventory and self.inventory.get_addr(spec.hostname) == spec.addr:
+            return None
+        return self._check_host_mtu(spec.hostname, addr)
 
     def _get_cephadm_version_for_host_prep(self) -> Optional[str]:
         """Extract cephadm version from cluster version string."""
@@ -2338,22 +2638,43 @@ Then run the following:
             )
         self.log.info('Successfully prepared host %s for sudo hardening', hostname)
 
-    def _add_host(self, spec):
-        # type: (HostSpec) -> str
+    def _close_unmanaged_host_con(self, host: str) -> None:
+        """Close the SSH connection to a host that is not in the inventory
+        (a host that failed to be added, or a host only checked or prepared),
+        instead of keeping it open until the mgr restarts."""
+        if host not in self.inventory:
+            self.ssh.reset_con(host)
+
+    def _add_host(self, spec: HostSpec, precheck: Optional[HostCheckResult] = None) -> str:
         """
         Add a host to be managed by the orchestrator.
 
-        :param host: host name
+        :param spec: host spec
+        :param precheck: result of the host check, when it was already run
+            by _check_hosts()
         """
+        try:
+            return self._do_add_host(spec, precheck)
+        except Exception:
+            # Whatever failed, if the host was not added, close the SSH
+            # connection opened to check it: nothing else will use it.
+            self._close_unmanaged_host_con(spec.hostname)
+            raise
+
+    def _do_add_host(self, spec: HostSpec, precheck: Optional[HostCheckResult] = None) -> str:
         HostSpec.validate(spec)
         # Drop the cached SSH connection when re-adding a host with a new
         # address. Otherwise check-host may reuse the old connection and
-        # validate the wrong machine.
+        # validate the wrong machine. _check_hosts() leaves such hosts out,
+        # so they are always checked here.
         addr_changed = spec.hostname in self.inventory and self.inventory.get_addr(spec.hostname) != spec.addr
         if addr_changed:
             self.ssh.reset_con(spec.hostname)
         try:
-            ip_addr = self._check_valid_addr(spec.hostname, spec.addr)
+            if precheck is None:
+                ip_addr = self._check_valid_addr(spec.hostname, spec.addr)
+            else:
+                ip_addr = self._use_host_check(spec.hostname, precheck)
         except Exception:
             # Validation failed. Clear the connection we just created to the
             # wrong address so future operations use a fresh connection.
@@ -2367,6 +2688,8 @@ Then run the following:
             raise
         if spec.addr == spec.hostname and ip_addr:
             spec.addr = ip_addr
+
+        mtu_warning = self._maybe_check_host_mtu(spec, ip_addr or spec.addr)
 
         if spec.hostname in self.inventory and self.inventory.get_addr(spec.hostname) != spec.addr:
             self.cache.refresh_all_host_info(spec.hostname)
@@ -2395,6 +2718,7 @@ Then run the following:
         if spec.hostname not in self.inventory:
             self.cache.prime_empty_host(spec.hostname)
         self.inventory.add_host(spec)
+        self.cache.registry_login_queue.add(spec.hostname)
         self.offline_hosts_remove(spec.hostname)
         if spec.status == 'maintenance':
             self.update_maintenance_healthcheck()
@@ -2410,7 +2734,10 @@ Then run the following:
                     f'Failed to prepare host {spec.hostname} for sudo hardening. '
                     f'Host was not added to the cluster. Error: {e}'
                 )
-        return "Added host '{}' with addr '{}'".format(spec.hostname, spec.addr)
+        res = "Added host '{}' with addr '{}'".format(spec.hostname, spec.addr)
+        if mtu_warning:
+            res += f'\nWARNING: {mtu_warning}'
+        return res
 
     @handle_orch_error
     def add_host(self, spec: HostSpec) -> str:
@@ -2589,6 +2916,7 @@ Then run the following:
 
         self.inventory.rm_host(host)
         self.cache.rm_host(host)
+        self.agent_cache.rm_agent(host)
         self.ssh.reset_con(host)
         # if host was in offline host list, we should remove it now.
         self.offline_hosts_remove(host)
@@ -2768,6 +3096,75 @@ Then run the following:
             self.set_health_warning("HOST_IN_MAINTENANCE", f"{len(in_maintenance)} {s} in maintenance mode", 1, [
                                     f"{h} is in maintenance" for h in in_maintenance])
 
+    def _get_host_osd_ids(self, hostname: str) -> List[int]:
+        """Return the ids of the OSDs cephadm runs on the given host. These
+        are the OSDs that 'cephadm host-maintenance enter' stops."""
+        return sorted(
+            int(dd.daemon_id)
+            for dd in self.cache.get_daemons_by_type('osd', host=hostname)
+            if dd.daemon_id and dd.daemon_id.isdigit()
+        )
+
+    def _get_noout_osd_ids(self, osd_ids: List[int]) -> Set[int]:
+        """Return the OSDs that have the noout flag set on themselves
+        already, e.g. by an administrator. Maintenance leaves these alone."""
+        osd_map = self.get('osd_map')
+        if not isinstance(osd_map, dict):
+            return set()
+        return {
+            o['osd'] for o in osd_map.get('osds', [])
+            if o.get('osd') in osd_ids and 'noout' in o.get('state', [])
+        }
+
+    def _maintenance_noout(self, action: str, targets: List[str]) -> Tuple[int, str]:
+        if not targets:
+            return 0, ''
+        rc, _, err = self.mon_command({
+            'prefix': f'osd {action}-group', 'flags': 'noout',
+            'who': targets, 'format': 'json',
+        })
+        return rc, err
+
+    @contextmanager
+    def _maintenance_noout_before_stop(self, hostname: str, host_daemons: Set[str],
+                                       force: bool) -> Iterator[None]:
+        """Roll back our noout flags if preparation fails before the stop attempt."""
+        host = self.inventory._inventory[hostname]
+        if 'osd' in host_daemons:
+            osds = self._get_host_osd_ids(hostname)
+            pending = host.get('maintenance_noout', [])
+            # Retain our flags from interrupted attempts and skip administrator flags.
+            flagged = self._get_noout_osd_ids(osds) - set(pending)
+            if flagged:
+                self.log.info(f"{hostname}: noout already set on {sorted(flagged)}, leaving it alone")
+            owned = sorted(set(pending) | (set(osds) - flagged))
+            host['maintenance_noout'] = owned
+            self.inventory.save()  # Record ownership before a possible mgr failover.
+            rc, err = self._maintenance_noout('set', [f'osd.{i}' for i in owned])
+            if rc:
+                if pending:
+                    host['maintenance_noout'] = pending
+                else:
+                    del host['maintenance_noout']
+                self.inventory.save()
+                msg = f"Unable to set the osds on {hostname} to noout (rc={rc}): {err}"
+                if not force:
+                    raise OrchestratorError(msg, errno=errno.EIO)
+                self.log.warning(msg)
+
+        try:
+            yield
+        except Exception:
+            if 'maintenance_noout' in host:
+                targets = [f'osd.{i}' for i in host['maintenance_noout']]
+                rc, err = self._maintenance_noout('unset', targets)
+                if rc:
+                    self.log.warning(f"Unable to roll back noout for {hostname}: {err}")
+                else:
+                    del host['maintenance_noout']
+                    self.inventory.save()
+            raise
+
     @handle_orch_error
     @host_exists()
     def enter_host_maintenance(self, hostname: str, force: bool = False, yes_i_really_mean_it: bool = False) -> str:
@@ -2776,8 +3173,8 @@ Then run the following:
         Placing a host into maintenance disables the cluster's ceph target in systemd
         and stops all ceph daemons. NVMe-oF gateways on the host are administratively
         disabled before daemons are stopped. If the host is an osd host we apply the
-        noout flag for the host subtree in crush to prevent data movement during a
-        host maintenance window.
+        noout flag to its OSDs to prevent data movement during a host maintenance
+        window.
 
         :param hostname: (str) name of the host (must match an inventory hostname)
 
@@ -2798,8 +3195,23 @@ Then run the following:
         if tgt_host.get("status", "").lower() == "maintenance":
             raise OrchestratorError(f"Host {hostname} is already in maintenance", errno=errno.EALREADY)
 
+        # make sure an OSD deployed just now is known, so that it gets the
+        # noout flag as well
+        refresh_err = CephadmServe(self)._refresh_host_daemons(hostname)
+        if refresh_err:
+            if not yes_i_really_mean_it:
+                raise OrchestratorError(
+                    f"Unable to refresh the daemons on {hostname}, so the OSDs to protect "
+                    f"with noout cannot be determined: {refresh_err}\n"
+                    "Note: this can be bypassed with --force --yes-i-really-mean-it",
+                    errno=errno.EIO)
+            self.log.warning(
+                f"maintenance mode request for {hostname} failed to refresh the daemons "
+                f"on the host, using the cached ones: {refresh_err}")
+
         host_daemons = self.cache.get_daemon_types(hostname)
         self.log.debug("daemons on host {}".format(','.join(host_daemons)))
+        stop_error: Optional[str] = None
         if host_daemons:
             # daemons on this host, so check the daemons can be stopped
             # and if so, place the host into maintenance by disabling the target
@@ -2808,52 +3220,40 @@ Then run the following:
                 raise OrchestratorError(
                     msg + '\nNote: Warnings can be bypassed with the --force flag', errno=rc)
 
-            if 'nvmeof' in host_daemons:
-                _updated, nvmeof_err = self._set_nvmeof_gateways_admin_state(
-                    hostname, enabled=False)
-                if nvmeof_err:
-                    if yes_i_really_mean_it:
-                        self.log.warning(
-                            f"maintenance mode request for {hostname} failed to disable "
-                            f"some NVMe-oF gateways: {nvmeof_err}")
-                    else:
-                        raise OrchestratorError(
-                            f"Unable to disable NVMe-oF gateways on {hostname}: {nvmeof_err}",
-                            errno=errno.EIO)
+            with self._maintenance_noout_before_stop(hostname, host_daemons, yes_i_really_mean_it):
+                if 'nvmeof' in host_daemons:
+                    _, nvmeof_err = self._set_nvmeof_gateways_admin_state(hostname, enabled=False)
+                    if nvmeof_err:
+                        msg = f"Unable to disable NVMe-oF gateways on {hostname}: {nvmeof_err}"
+                        if not yes_i_really_mean_it:
+                            raise OrchestratorError(msg, errno=errno.EIO)
+                        self.log.warning(msg)
 
-            # call the host-maintenance function
-            with self.async_timeout_handler(hostname, 'cephadm host-maintenance enter'):
-                _out, _err, _code = self.wait_async(
-                    CephadmServe(self)._run_cephadm(
-                        hostname, cephadmNoImage, "host-maintenance",
-                        ["enter"],
-                        error_ok=True))
-            returned_msg = _err[0].split('\n')[-1]
-            if (returned_msg.startswith('failed') or returned_msg.startswith('ERROR')) and not yes_i_really_mean_it:
-                raise OrchestratorError(f"Failed to place {hostname} into maintenance for cluster {self._cluster_fsid}", errno=errno.EPERM)
-            if "osd" in host_daemons:
-                crush_node = hostname if '.' not in hostname else hostname.split('.')[0]
-                rc, out, err = self.mon_command({
-                    'prefix': 'osd set-group',
-                    'flags': 'noout',
-                    'who': [crush_node],
-                    'format': 'json'
-                })
-                if rc and not yes_i_really_mean_it:
-                    self.log.warning(
-                        f"maintenance mode request for {hostname} failed to SET the noout group (rc={rc})")
-                    raise OrchestratorError(
-                        f"Unable to set the osds on {hostname} to noout (rc={rc})", errno=errno.EIO)
-                elif not rc:
-                    self.log.info(
-                        f"maintenance mode request for {hostname} has SET the noout group")
+            try:
+                with self.async_timeout_handler(hostname, 'cephadm host-maintenance enter'):
+                    _out, _err, _code = self.wait_async(
+                        CephadmServe(self)._run_cephadm(
+                            hostname, cephadmNoImage, "host-maintenance",
+                            ["enter"],
+                            error_ok=True))
+                returned_msg = _err[0].split('\n')[-1]
+                if returned_msg.startswith(('failed', 'ERROR')) and not yes_i_really_mean_it:
+                    stop_error = returned_msg
+            except Exception as e:
+                stop_error = str(e)
 
-        # update the host status in the inventory
-        tgt_host["status"] = "maintenance"
-        self.inventory._inventory[hostname] = tgt_host
+        # A failed stop may already have stopped some daemons. In either case
+        # record maintenance so that exit can restart them and release noout.
+        tgt_host.setdefault('maintenance_noout', [])
+        tgt_host['status'] = 'maintenance'
         self.inventory.save()
-
         self.update_maintenance_healthcheck()
+        if stop_error is not None:
+            raise OrchestratorError(
+                f"Failed to place {hostname} into maintenance for cluster {self._cluster_fsid}: "
+                f"{stop_error}\nThe host is in maintenance because some daemons may have stopped. "
+                f"Run 'ceph orch host maintenance exit {hostname}' to bring it back.",
+                errno=errno.EPERM)
         return f'Daemons for Ceph cluster {self._cluster_fsid} stopped on host {hostname}. Host {hostname} moved to maintenance mode'
 
     @handle_orch_error
@@ -2862,8 +3262,8 @@ Then run the following:
         """Exit maintenance mode and return a host to an operational state
 
         Returning from maintenance will enable the clusters systemd target and
-        start it, re-enable any NVMe-oF gateways on the host, and remove any
-        noout that has been added for the host if the host has osd daemons
+        start it, re-enable any NVMe-oF gateways on the host, and remove the
+        noout flags that entering maintenance has set on the host's OSDs
 
         :param hostname: (str) host name
         :param force: (bool) force removal of the host from maintenance mode
@@ -2907,6 +3307,12 @@ Then run the following:
         if offline and not force:
             raise OrchestratorValidationError("Taking an offline host out of maintenance mode requires --force", errno=errno.EAGAIN)
 
+        targets = [f'osd.{i}' for i in tgt_host.get('maintenance_noout', [])]
+        if 'maintenance_noout' not in tgt_host and 'osd' in self.cache.get_daemon_types(hostname):
+            # Older releases protected the bucket named after the short hostname.
+            targets = [hostname.split('.')[0]]
+        noout_left_reason = "The host is offline" if host_offline else ""
+
         # no point trying these parts if we know the host is offline
         if not host_offline:
             with self.async_timeout_handler(hostname, 'cephadm host-maintenance exit'):
@@ -2921,22 +3327,13 @@ Then run the following:
                     raise OrchestratorError(
                         f"Failed to exit maintenance state for host {hostname}, cluster {self._cluster_fsid}", errno=errno.EPERM)
 
-            if "osd" in self.cache.get_daemon_types(hostname):
-                crush_node = hostname if '.' not in hostname else hostname.split('.')[0]
-                rc, _out, _err = self.mon_command({
-                    'prefix': 'osd unset-group',
-                    'flags': 'noout',
-                    'who': [crush_node],
-                    'format': 'json'
-                })
-                if rc:
-                    self.log.warning(
-                        f"exit maintenance request failed to UNSET the noout group for {hostname}, (rc={rc})")
-                    if not force:
-                        raise OrchestratorError(f"Unable to set the osds on {hostname} to noout (rc={rc})", errno=errno.EIO)
-                else:
-                    self.log.info(
-                        f"exit maintenance request has UNSET for the noout group on host {hostname}")
+            rc, err = self._maintenance_noout('unset', targets)
+            if rc:
+                if not force:
+                    raise OrchestratorError(
+                        f"Unable to unset noout for the osds on {hostname} (rc={rc}): {err}",
+                        errno=errno.EIO)
+                noout_left_reason = f"Unsetting noout failed (rc={rc}: {err})"
 
             if 'nvmeof' in self.cache.get_daemon_types(hostname):
                 _updated, nvmeof_err = self._set_nvmeof_gateways_admin_state(
@@ -2952,6 +3349,7 @@ Then run the following:
 
         # update the host record status
         tgt_host['status'] = ""
+        tgt_host.pop('maintenance_noout', None)
         self.inventory._inventory[hostname] = tgt_host
         self.inventory.save()
         # make sure we refresh state for this host now that it's out
@@ -2961,7 +3359,13 @@ Then run the following:
 
         self.update_maintenance_healthcheck()
 
-        return f"Ceph cluster {self._cluster_fsid} on {hostname} has exited maintenance mode"
+        msg = f"Ceph cluster {self._cluster_fsid} on {hostname} has exited maintenance mode"
+        if targets and noout_left_reason:
+            self.log.warning(f"{hostname}: {noout_left_reason}; leaving noout on {targets}")
+            msg += (f"\n{noout_left_reason}, so noout was left set on {', '.join(targets)}. "
+                    f"Unset it with 'ceph osd unset-group noout {' '.join(targets)}' "
+                    "when appropriate.")
+        return msg
 
     @handle_orch_error
     @host_exists()
@@ -3440,7 +3844,7 @@ Then run the following:
         self._daemon_action_set_image(action, image, d.daemon_type, d.daemon_id)
 
         self.log.info(f'Schedule {action} daemon {daemon_name}')
-        msg = self._schedule_daemon_action(daemon_name, action)
+        msg = self._schedule_daemon_action(daemon_name, action, force=force)
         note = self._unmanaged_noop_note(d.service_name())
         if note:
             msg += f'\n{note}'
@@ -3457,7 +3861,7 @@ Then run the following:
             self.cache.get_daemons_by_type('mgr')).container_image_digests
         return digests if digests else []
 
-    def _schedule_daemon_action(self, daemon_name: str, action: str) -> str:
+    def _schedule_daemon_action(self, daemon_name: str, action: str, force: bool = False) -> str:
         dd = self.cache.get_daemon(daemon_name)
         assert dd.daemon_type is not None
         assert dd.daemon_id is not None
@@ -3466,7 +3870,7 @@ Then run the following:
                 and not self.mgr_service.mgr_map_has_standby():
             raise OrchestratorError(
                 f'Unable to schedule redeploy for {daemon_name}: No standby MGRs')
-        self.cache.schedule_daemon_action(dd.hostname, dd.name(), action)
+        self.cache.schedule_daemon_action(dd.hostname, dd.name(), action, force=force)
         self.cache.save_host(dd.hostname)
         msg = "Scheduled to {} {} on host '{}'".format(action, daemon_name, dd.hostname)
         self._kick_serve_loop()
@@ -3517,6 +3921,8 @@ Then run the following:
         )
         self._trigger_preview_refresh(service_name=service_name)
         if service_name in self.spec_store:
+            if self.spec_store[service_name].spec.service_type == 'agent':
+                self.agent_helpers.check_agent_service_remove()
             if self.spec_store[service_name].spec.service_type in ('mon', 'mgr'):
                 return (
                     f'Unable to remove {service_name} service.\n'
@@ -4273,11 +4679,28 @@ Then run the following:
                 'certificate': self.cert_mgr.get_root_ca()}
 
     @handle_orch_error
-    def cert_store_cert_ls(self,
-                           filter_by: str = '',
-                           show_details: bool = False,
-                           include_cephadm_signed: bool = False) -> Dict[str, Any]:
-        return self.cert_mgr.cert_ls(filter_by, show_details, include_cephadm_signed)
+    def cert_store_cert_ls(
+        self,
+        filter_by: str = '',
+        show_details: bool = False,
+        include_cephadm_signed: bool = False
+    ) -> Dict[str, Any]:
+        return self.cert_mgr.cert_ls(
+            filter_by, show_details, include_cephadm_signed
+        )
+
+    @handle_orch_error
+    def show_agent_config(self) -> Dict[str, str]:
+        agent = self.http_server.agent
+        return {
+            'agent_refresh_rate': str(agent.compute_agents_refrsh_rate()),
+            'agent_avg_concurrency': str(agent.compute_agents_avg_concurrency()),
+            'agent_initial_startup_delay_max': str(agent.get_initial_delay()),
+            'agent_jitter_seconds': str(agent.get_jitter()),
+            'agent_report_timeout': str(agent.get_report_timeout()),
+            'agent_down_multiplier': str(self.agent_down_multiplier),
+            'agent_starting_port': str(self.agent_starting_port),
+        }
 
     @handle_orch_error
     def cert_store_bindings_ls(self) -> Dict[str, Dict[str, List[str]]]:
@@ -4479,7 +4902,12 @@ Then run the following:
         service_name: Optional[str] = None,
         hostname: Optional[str] = None,
     ) -> str:
-        self.cert_mgr.save_key(key_name, key, service_name, hostname, True)
+        # The key belongs to the pair of its certificate: do not let it override
+        # a pair that is not editable (inline in the spec or cephadm-generated).
+        cert_name = key_name.replace('_key', '_cert')
+        if not self.cert_mgr.is_cert_editable(cert_name, service_name or '', hostname or ''):
+            self._raise_non_editable_cert_error(cert_name, key_name, service_name or '', hostname or '')
+        self.cert_mgr.save_key(key_name, key, service_name, hostname, user_made=True, editable=True)
         return f'Key for {key_name} set correctly'
 
     @handle_orch_error
@@ -4770,12 +5198,20 @@ Then run the following:
                         f"\nunder the certificate '{svc.cert_name}' within the certmgr store. To set the certificate, use:\n"
                         f"\n  > ceph orch certmgr cert-key set --consumer {spec.service_type} --service-name {spec.service_name()} -i <cert-key-pem-file> \n"
                     )
+            elif svc.SCOPE == TLSObjectScope.GLOBAL:
+                cert_warning += (
+                    f"\n\n\nWarning: SSL is configured with '{CertificateSource.REFERENCE.value}', and this service uses a global certificate.\n\n"
+                    f"To configure the certificate/key, run:\n"
+                    f"  > ceph orch certmgr cert-key set --consumer {spec.service_type} -i <cert-key-pem-file>\n\n"
+                    f"Then run:\n"
+                    f"  > ceph orch reconfig {spec.service_name()}\n"
+                    f"to reconfigure the service with the certificate."
+                )
             else:
                 cert_warning += (
                     f"\n\n\nWarning: SSL is configured with '{CertificateSource.REFERENCE.value}', and this service uses per-host certificates.\n\n"
-                    f"To configure keys/certificates, run the following commands for each host daemons are deployed on:\n"
-                    f"  > ceph orch certmgr cert set --cert-name {svc.cert_name} --service-name {spec.service_name()} --hostname <host>  -i <cert-file>\n"
-                    f"  > ceph orch certmgr key set --key-name {svc.cert_name} --service-name {spec.service_name()} --hostname <host> -i <key-file>\n\n"
+                    f"To configure keys/certificates, run the following command for each host daemons are deployed on:\n"
+                    f"  > ceph orch certmgr cert-key set --consumer {spec.service_type} --service-name {spec.service_name()} --hostname <host> -i <cert-key-pem-file>\n\n"
                     f"Once all certificates are provisioned, run:\n"
                     f"  > ceph orch reconfig {spec.service_name()}\n"
                     f"to reconfigure the service with the certificates."
@@ -4877,7 +5313,34 @@ Then run the following:
         spec.certificate_source = CertificateSource.INLINE.value
         spec.rgw_frontend_ssl_certificate = None
 
+    def _validate_jaeger_spec(self, spec: TracingSpec) -> None:
+        """Jaeger needs an Elasticsearch backend: either es_nodes pointing at
+        an external one, or a cephadm-managed elasticsearch service."""
+        if (
+            spec.es_nodes
+            or any(s.service_type == 'elasticsearch'
+                   for s in self.spec_store.active_specs.values())
+            or any(s.service_type == 'elasticsearch'
+                   for s in self.spec_store.spec_preview.values())
+        ):
+            return
+        raise OrchestratorError(
+            'A jaeger service requires an Elasticsearch backend: either set '
+            '`es_nodes` in the jaeger spec to use an external Elasticsearch, or '
+            'apply an `elasticsearch` service first.')
+
     def _apply_service_spec(self, spec: ServiceSpec) -> str:
+        agent_note = ''
+        if spec.service_type == 'agent':
+            spec, agent_note = self.agent_helpers.check_agent_spec_apply(spec)
+            if self.agent_helpers.agent_spec_unchanged(spec):
+                return (
+                    'The agent service is managed by the mgr/cephadm/use_agent setting'
+                    ' and is already up to date; nothing to do.\n'
+                    f'To redeploy the agents, run: ceph orch redeploy {spec.service_name()}'
+                    f'{agent_note}'
+                )
+
         if spec.placement.is_empty():
             # fill in default placement
             defaults = {
@@ -4902,13 +5365,12 @@ Then run the following:
                 'crash': PlacementSpec(host_pattern='*'),
                 'container': PlacementSpec(count=1),
                 'pushgateway': PlacementSpec(count=1),
+                'rgw-gap-list': PlacementSpec(count=1),
                 'snmp-gateway': PlacementSpec(count=1),
                 'mgmt-gateway': PlacementSpec(count=1),
                 'oauth2-proxy': PlacementSpec(count=1),
                 'elasticsearch': PlacementSpec(count=1),
-                'jaeger-agent': PlacementSpec(host_pattern='*'),
-                'jaeger-collector': PlacementSpec(count=1),
-                'jaeger-query': PlacementSpec(count=1),
+                'jaeger': PlacementSpec(count=1),
                 'node-proxy': PlacementSpec(host_pattern='*'),
                 SMBService.TYPE: PlacementSpec(count=1),
             }
@@ -4924,6 +5386,9 @@ Then run the following:
 
         host_count = len(self.inventory.keys())
         max_count = self.max_count_per_host
+
+        if spec.service_type == 'jaeger':
+            self._validate_jaeger_spec(cast(TracingSpec, spec))
 
         self._check_and_migrate_legacy_rgw_frontend_ssl_field(spec)
         cert_warning = self._check_cert_source(spec)
@@ -4977,11 +5442,24 @@ Then run the following:
             allow_colo=service_registry.get_service(spec.service_type).allow_colo(),
         ).validate()
 
+        revived = False
+        if not spec.preview_only and self.spec_store.undelete(spec.service_name()):
+            # Applying a service that is pending removal ('orch rm') cancels
+            # the removal. Otherwise the spec would stay marked deleted: it
+            # would not be reconciled and its daemons would be removed as
+            # orphans, while 'orch apply' reported success.
+            revived = True
+            self.log.info('Cancelled the pending removal of service %s' % spec.service_name())
         self.log.info('Saving service %s spec with placement %s' % (
             spec.service_name(), spec.placement.pretty_str()))
         self.spec_store.save(spec)
         self._kick_serve_loop()
-        msg = f"Scheduled {spec.service_name()} update...{cert_warning}"
+        msg = f"Scheduled {spec.service_name()} update...{cert_warning}{agent_note}"
+        if revived:
+            msg += (
+                f'\nNOTE: {spec.service_name()} was pending removal. The'
+                f' removal has been cancelled.'
+            )
         if spec.unmanaged:
             # Spec is stored, but reconciliation/_check_daemons will no-op until
             # the service is managed again. Do not special-case OSDs here: an
@@ -5001,6 +5479,15 @@ Then run the following:
         no_overwrite: bool = False,
         continue_on_error: bool = True
     ) -> List[str]:
+        # When the specs add several hosts, check them all at once first
+        # instead of one by one as each host is added.
+        host_specs = [
+            cast(HostSpec, spec) for spec in specs
+            if spec.service_type == 'host'
+            and not (no_overwrite and cast(HostSpec, spec).hostname in self.inventory)
+        ]
+        prechecks = self._check_hosts(host_specs) if len(host_specs) > 1 else {}
+
         results = []
         for spec in specs:
             if no_overwrite:
@@ -5008,19 +5495,33 @@ Then run the following:
                     results.append('Skipped %s host spec. To change %s spec omit --no-overwrite flag'
                                    % (cast(HostSpec, spec).hostname, spec.service_type))
                     continue
-                elif cast(ServiceSpec, spec).service_name() in self.spec_store:
+                elif spec.service_type != 'host' and cast(ServiceSpec, spec).service_name() in self.spec_store:
                     results.append('Skipped %s service spec. To change %s spec omit --no-overwrite flag'
                                    % (cast(ServiceSpec, spec).service_name(), cast(ServiceSpec, spec).service_name()))
                     continue
             try:
-                res = self._apply(spec)
+                if spec.service_type == 'host':
+                    host_spec = cast(HostSpec, spec)
+                    res = self._add_host(host_spec, prechecks.get(host_spec.hostname))
+                else:
+                    res = self._apply(spec)
                 results.append(res)
             except Exception as e:
                 if continue_on_error:
                     results.append(f'Failed to apply spec for {spec}: {str(e)}')
                 else:
+                    # The hosts after this one were checked by _check_hosts()
+                    # but will not be added: close the connections opened to
+                    # check them, as _add_host() does for a host not added.
+                    for host in prechecks:
+                        self._close_unmanaged_host_con(host)
                     raise e
         return results
+
+    @handle_orch_error
+    def get_last_success_specs(self) -> Dict[str, ServiceSpec]:
+        specs = {name: self.spec_store.get_last_working_spec(name) for name in self.spec_store.all_specs}
+        return {name: spec for name, spec in specs.items() if spec}
 
     @handle_orch_error
     def apply_mgr(self, spec: ServiceSpec) -> str:
@@ -5111,6 +5612,10 @@ Then run the following:
 
     @handle_orch_error
     def apply_ceph_exporter(self, spec: ServiceSpec) -> str:
+        return self._apply(spec)
+
+    @handle_orch_error
+    def apply_rgw_gap_list(self, spec: ServiceSpec) -> str:
         return self._apply(spec)
 
     @handle_orch_error
@@ -5237,9 +5742,9 @@ Then run the following:
             # `--daemon_types "mon, crash"` is treated the same as `--daemon_types "mon,crash"`.
             daemon_types = [dtype.strip() for dtype in daemon_types]
             for dtype in daemon_types:
-                if dtype not in utils.CEPH_IMAGE_TYPES:
+                if dtype not in utils.SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES:
                     raise OrchestratorError(f'Upgrade aborted - Got unexpected daemon type "{dtype}".\n'
-                                            f'Viable daemon types for this command are: {utils.CEPH_IMAGE_TYPES}')
+                                            f'Viable daemon types for this command are: {utils.SUPPORTED_UPGRADE_DAEMON_TYPE_FILTER_TYPES}')
         if services is not None:
             for service in services:
                 if service not in self.spec_store:

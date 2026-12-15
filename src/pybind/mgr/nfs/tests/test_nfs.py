@@ -1143,6 +1143,38 @@ NFS_CORE_PARAM {
         assert len(exports) == 2
         assert exports[0].export_id == 1
 
+    def test_remove_obj_updates_config_before_removing_object(self) -> None:
+        self._do_mock_test(
+            self._do_test_remove_obj_updates_config_before_removing_object)
+
+    def _do_test_remove_obj_updates_config_before_removing_object(self) -> None:
+        """
+        The %url reference must be dropped from conf-nfs.<cluster> before the
+        export object is deleted, so that an interruption between the two
+        RADOS operations never leaves a dangling %url in the config object.
+        """
+        from nfs.rados_utils import NFSRados
+
+        conf_obj = f'conf-nfs.{self.cluster_id}'
+        url = f'rados://{NFS_POOL_NAME}/{self.cluster_id}/export-1'
+        store = self.temp_store[self.cluster_id]
+        assert url in store[conf_obj].raw
+
+        def remove_mock(key: str) -> None:
+            assert url not in store[conf_obj].raw, \
+                'export object removed while config still references it'
+            self._ioctx_remove_mock(key)
+
+        self.io_mock.remove_object.side_effect = remove_mock
+
+        nfs_mod = Module('nfs', '', '')
+        NFSRados(nfs_mod.rados, self.cluster_id).remove_obj('export-1', conf_obj)
+
+        self.io_mock.remove_object.assert_called_once_with('export-1')
+        assert 'export-1' not in store
+        assert url not in store[conf_obj].raw
+        assert f'rados://{NFS_POOL_NAME}/{self.cluster_id}/export-2' in store[conf_obj].raw
+
     def test_create_export_rgw_bucket(self):
         self._do_mock_test(self._do_test_create_export_rgw_bucket)
 
@@ -2534,6 +2566,49 @@ EXPORT {
 
         assert rm_entities == []
         deleted.assert_called_once_with(self.cluster_id)
+
+    def test_recreated_cluster_does_not_inherit_exports(self):
+        self._do_mock_test(self._do_test_recreated_cluster_does_not_inherit_exports)
+
+    def _do_test_recreated_cluster_does_not_inherit_exports(self):
+        """A cluster id reused after an orphan cleanup comes up without exports.
+
+        The exports of the deleted cluster went with its namespace, but only
+        the cache says what 'nfs export ls' reports, and nothing reads the
+        namespace a second time.
+        """
+        nfs_mod = Module('nfs', '', '')
+        conf = nfs_mod.export_mgr
+        cluster = NFSCluster(nfs_mod)
+
+        assert conf.list_exports(self.cluster_id) == ['/cephfs_a/', '/rgw', '/cephfs_b/']
+
+        def empty_namespace(cluster_id: str) -> None:
+            self.temp_store[cluster_id] = {}
+
+        # The service is gone from the orchestrator while its objects are
+        # not: exactly what 'orch rm nfs.<id>' leaves behind. has_objects()
+        # and delete_config_obj() are stubbed because the fake RADOS of these
+        # tests neither iterates nor removes objects.
+        with mock.patch('nfs.cluster.available_clusters', return_value=[]), \
+                mock.patch('nfs.export.available_clusters', return_value=[]), \
+                mock.patch('nfs.rados_utils.NFSRados.has_objects',
+                           return_value=True), \
+                mock.patch.object(cluster, 'delete_config_obj',
+                                  side_effect=empty_namespace):
+            cluster.delete_nfs_cluster(self.cluster_id)
+
+        assert self.temp_store[self.cluster_id] == {}
+
+        with mock.patch('nfs.cluster.create_ganesha_pool'), \
+                mock.patch('nfs.cluster.available_clusters', return_value=[]), \
+                mock.patch.object(cluster, '_call_orch_apply_nfs'):
+            cluster.create_nfs_cluster(cluster_id=self.cluster_id,
+                                       placement='host1',
+                                       virtual_ip=None)
+
+        assert conf.list_exports(self.cluster_id) == []
+        assert list(self.temp_store[self.cluster_id]) == ['conf-nfs.foo']
 
     def test_cephfs_client_pool_teardown_without_a_configured_pool(self):
         self._do_mock_test(

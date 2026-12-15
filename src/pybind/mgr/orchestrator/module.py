@@ -193,6 +193,7 @@ class ServiceType(enum.Enum):
     promtail = 'promtail'
     alloy = 'alloy'
     pushgateway = 'pushgateway'
+    rgw_gap_list = 'rgw-gap-list'
     mds = 'mds'
     rgw = 'rgw'
     nfs = 'nfs'
@@ -200,9 +201,7 @@ class ServiceType(enum.Enum):
     nvmeof = 'nvmeof'
     snmp_gateway = 'snmp-gateway'
     elasticsearch = 'elasticsearch'
-    jaeger_agent = 'jaeger-agent'
-    jaeger_collector = 'jaeger-collector'
-    jaeger_query = 'jaeger-query'
+    jaeger = 'jaeger'
 
 
 class ServiceAction(enum.Enum):
@@ -1000,10 +999,16 @@ class OrchestratorCli(OrchestratorClientMixin, MgrModule):
                        service_name: Optional[str] = None,
                        export: bool = False,
                        format: Format = Format.plain,
-                       refresh: bool = False) -> HandleCommandResult:
+                       refresh: bool = False,
+                       last_success: bool = False) -> HandleCommandResult:
         """
         List services known to orchestrator
+
+        With --export --last-success, print the last spec of each service
+        that cephadm applied without an error being reported.
         """
+        if last_success and not export:
+            return HandleCommandResult(-errno.EINVAL, stderr='--last-success requires --export')
         if export and format == Format.plain:
             format = Format.yaml
 
@@ -1024,6 +1029,12 @@ class OrchestratorCli(OrchestratorClientMixin, MgrModule):
             with service_spec_allow_invalid_from_json():
                 if export:
                     data = [s.spec for s in services if s.deleted is None]
+                    if last_success:
+                        last = raise_if_exception(self.get_last_success_specs())
+                        data = [last[d.service_name()] for d in data if d.service_name() in last]
+                        if service_name and not data:
+                            err = 'No successful apply recorded yet for' if services else 'Unknown service'
+                            return HandleCommandResult(-errno.ENOENT, stderr=f"{err} '{service_name}'")
                     return HandleCommandResult(stdout=to_format(data, format, many=True, cls=ServiceSpec))
                 else:
                     return HandleCommandResult(stdout=to_format(services, format, many=True, cls=ServiceDescription))
@@ -1477,15 +1488,30 @@ class OrchestratorCli(OrchestratorClientMixin, MgrModule):
         result = raise_if_exception(completion)
         return HandleCommandResult(stdout=json.dumps(result))
 
+    @OrchestratorCLICommand.Read('orch agent show-config')
+    def _show_cephadm_agent_config(self) -> HandleCommandResult:
+        completion = self.show_agent_config()
+        result = raise_if_exception(completion)
+        return HandleCommandResult(stdout=json.dumps(result))
+
     @OrchestratorCLICommand.Write('orch alertmanager set-credentials')
-    def _set_alertmanager_access_info(self, username: Optional[str] = None, password: Optional[str] = None, inbuf: Optional[str] = None) -> HandleCommandResult:
+    def _set_alertmanager_access_info(
+        self,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        inbuf: Optional[str] = None,
+    ) -> HandleCommandResult:
         try:
-            username, password = self._get_credentials(username, password, inbuf)
-            completion = self.set_alertmanager_access_info(username, password)
+            username, password = self._get_credentials(
+                username, password, inbuf
+            )
+            completion = self.set_alertmanager_access_info(
+                username, password
+            )
             result = raise_if_exception(completion)
             return HandleCommandResult(stdout=json.dumps(result))
         except ArgumentError as e:
-            return HandleCommandResult(-errno.EINVAL, "", (str(e)))
+            return HandleCommandResult(-errno.EINVAL, '', str(e))
 
     @OrchestratorCLICommand.Write('orch prometheus get-credentials')
     def _get_prometheus_access_info(self) -> HandleCommandResult:
@@ -2425,7 +2451,6 @@ Usage:
     @OrchestratorCLICommand.Write('orch apply jaeger')
     def _apply_jaeger(self,
                       es_nodes: Optional[str] = None,
-                      without_query: bool = False,
                       placement: Optional[str] = None,
                       unmanaged: bool = False,
                       dry_run: bool = False,
@@ -2438,7 +2463,6 @@ Usage:
 
         spec = TracingSpec(service_type='jaeger-tracing',
                            es_nodes=es_nodes,
-                           without_query=without_query,
                            placement=PlacementSpec.from_string(placement),
                            unmanaged=unmanaged)
         specs: List[ServiceSpec] = spec.get_tracing_specs()

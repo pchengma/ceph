@@ -353,7 +353,7 @@ class TestIngressService:
                                 'script_user root\n'
                                 '}\n\n'
                                 'vrrp_script check_backend {\n    '
-                                'script "/usr/bin/curl http://1.2.3.7:8999/health"\n    '
+                                'script "/usr/bin/curl -fs --connect-timeout 2 --max-time 3 http://1.2.3.7:8999/health"\n    '
                                 'weight -20\n    '
                                 'interval 2\n    '
                                 'rise 2\n    '
@@ -526,7 +526,7 @@ class TestIngressService:
                                 'script_user root\n'
                                 '}\n\n'
                                 'vrrp_script check_backend {\n    '
-                                'script "/usr/bin/curl http://[1::4]:8999/health"\n    '
+                                'script "/usr/bin/curl -fs --connect-timeout 2 --max-time 3 http://[1::4]:8999/health"\n    '
                                 'weight -20\n    '
                                 'interval 2\n    '
                                 'rise 2\n    '
@@ -736,7 +736,7 @@ class TestIngressService:
                                 'script_user root\n'
                                 '}\n\n'
                                 'vrrp_script check_backend {\n    '
-                                'script "/usr/bin/curl http://1.2.3.7:8999/health"\n    '
+                                'script "/usr/bin/curl -fs --connect-timeout 2 --max-time 3 http://1.2.3.7:8999/health"\n    '
                                 'weight -20\n    '
                                 'interval 2\n    '
                                 'rise 2\n    '
@@ -874,7 +874,7 @@ class TestIngressService:
                                     'script_user root\n'
                                     '}\n\n'
                                     'vrrp_script check_backend {\n    '
-                                    'script "/usr/bin/curl http://1.2.3.1:8999/health"\n    '
+                                    'script "/usr/bin/curl -fs --connect-timeout 2 --max-time 3 http://1.2.3.1:8999/health"\n    '
                                     'weight -20\n    '
                                     'interval 2\n    '
                                     'rise 2\n    '
@@ -1059,6 +1059,8 @@ class TestIngressService:
                         service_name=s.service_name())))
                 ganesha_conf = nfs_generated_conf['files']['ganesha.conf']
                 assert "Bind_addr = 1.2.3.0/24" in ganesha_conf
+                assert 'register_service = true' in ganesha_conf
+                assert 'nodeid = "foo.test.0.0"' in ganesha_conf
 
                 keepalived_generated_conf = service_registry.get_service('ingress').keepalived_generate_config(
                     CephadmDaemonDeploySpec(host='test', daemon_id='ingress', service_name=ispec.service_name()))
@@ -1241,6 +1243,7 @@ class TestIngressService:
             '        Enable_UDP = false;\n'
             '        NFS_Port = 2049;\n'
             '        allow_set_io_flusher_fail = true;\n'
+            '        Cluster_Members = 192.168.122.111, 192.168.122.222;\n'
             '}\n'
             '\n'
             'NFSv4 {\n'
@@ -1257,10 +1260,6 @@ class TestIngressService:
             '        namespace = "foo";\n'
             '}\n'
             '\n'
-            'CEPH_NODES_LIST {\n'
-            '        Ceph_Nodes = 192.168.122.111, 192.168.122.222;\n'
-            '}\n'
-            '\n'
             'RADOS_URLS {\n'
             '        UserId = "nfs.foo";\n'
             '        watch_url = '
@@ -1270,6 +1269,11 @@ class TestIngressService:
             'RGW {\n'
             '        cluster = "ceph";\n'
             '        name = "client.nfs.foo.test.0.0-rgw";\n'
+            '}\n'
+            '\n'
+            'CEPH {\n'
+            '        register_service = true;\n'
+            '        nodeid = "foo.test.0.0";\n'
             '}\n'
             '\n'
             '\n'
@@ -1284,6 +1288,7 @@ class TestIngressService:
                 '[client.nfs.foo]\n'
                 'key = None\n'
             ),
+            'log_to_file': False,
             'namespace': 'foo',
             'pool': '.nfs',
             'rgw': {
@@ -1513,6 +1518,8 @@ class TestIngressService:
         )
         ganesha_conf = nfs_generated_conf['files']['ganesha.conf']
         assert "Bind_addr = 10.10.2.20" in ganesha_conf
+        assert 'register_service = true' in ganesha_conf
+        assert 'nodeid = "foo.test.0.0"' in ganesha_conf
 
 
 def test_keepalived_choose_next_action_redeploy_on_deps_change_when_stopped():
@@ -1935,6 +1942,48 @@ def test_keepalived_should_auto_start_keepalive_only_backend():
 
     mgr.cache.get_daemons_by_service.side_effect = _with_nfs
     assert IngressService.keepalived_should_auto_start(mgr, k, spec)
+
+
+def test_keepalived_auto_start_ignores_stale_daemon_on_unreachable_host():
+    ispec = IngressSpec(
+        service_type='ingress',
+        service_id='nfs.foo',
+        backend_service='nfs.foo',
+        virtual_ip='1.2.3.4/24',
+        keepalive_only=True,
+        placement=PlacementSpec(count=1, hosts=['h1', 'h2']),
+    )
+    live = DaemonDescription(
+        daemon_type='keepalived',
+        daemon_id='nfs.foo.h2.k',
+        hostname='h2',
+        service_name='ingress.nfs.foo',
+        status=DaemonDescriptionStatus.stopped,
+    )
+    stale = DaemonDescription(
+        daemon_type='keepalived',
+        daemon_id='nfs.foo.h1.k',
+        hostname='h1',
+        service_name='ingress.nfs.foo',
+    )
+    nfs_d = DaemonDescription(
+        daemon_type='nfs',
+        daemon_id='foo.0.1.h2.x',
+        hostname='h2',
+        service_name='nfs.foo',
+        status=DaemonDescriptionStatus.running,
+    )
+    mgr = MagicMock()
+    mgr.cache.get_schedulable_hosts.return_value = [HostSpec('h1'), HostSpec('h2')]
+    mgr.cache.is_host_unreachable.side_effect = lambda h: h == 'h1'
+    mgr.cache.get_daemons_by_service.side_effect = (
+        lambda n: [live, stale] if n == 'ingress.nfs.foo' else [nfs_d]
+    )
+    assert IngressService.keepalived_should_auto_start(mgr, live, ispec)
+
+    # both hosts reachable: genuine excess, must not auto start
+    mgr.cache.is_host_unreachable.side_effect = lambda h: False
+    assert not IngressService.keepalived_should_auto_start(mgr, live, ispec)
 
 
 def test_tls_dependencies_apply_only_to_haproxy():

@@ -43,7 +43,8 @@ class SeastoreSuper final: public Super {
     if (coll_node) {
       SUBDEBUGT(seastore_onode, "update coll {} onode root {} ...",
                 c.t, cid, addr);
-      coll_node = tm.get_mutable_extent(c.t, coll_node)
+      auto view = tm.get_etvr().peek_extent_viewable_by_trans(c.t, coll_node);
+      coll_node = tm.get_mutable_extent(c.t, view->cast<CollectionNode>())
         ->cast<CollectionNode>();
       coll_node->update_value(
         collection_manager::coll_context_t{tm, c.t}, cid,
@@ -181,7 +182,7 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
       std::ignore = len;
       return NodeExtentRef(extent);
     }).handle_error_interruptible(
-      crimson::ct_error::enospc::assert_failure{"unexpected enospc"},
+      crimson::ct_error::enospc::assert_failure("unexpected enospc"),
       alloc_iertr::pass_further{}
     );
   }
@@ -216,30 +217,29 @@ class SeastoreNodeExtentManager final: public TransactionManagerHandle {
       if (trigger_eagain()) {
         SUBDEBUGT(seastore_onode, "get root: trigger eagain", t);
         t.test_set_conflict();
-        return getsuper_iertr::make_ready_future<Super::URef>();
+        co_return Super::URef();
       }
     }
     if (cid == coll_t::meta()) {
-      return tm.read_meta_onode_root(t).si_then(
-          [this, &t, &tracker](auto root_addr) {
-        SUBTRACET(seastore_onode, "meta got root {}", t, root_addr);
-        return Super::URef(new SeastoreSuper(t, tracker, root_addr, tm));
-      });
+      auto root_addr = co_await tm.read_meta_onode_root(t);
+      SUBTRACET(seastore_onode, "meta got root {}", t, root_addr);
+      co_return Super::URef(new SeastoreSuper(t, tracker, root_addr, tm));
     }
-    return tm.read_collection_root(t).si_then(
-        [this, &t](auto coll_root) {
-      return collection_manager.get_coll_node(coll_root, t);
-    }).handle_error_interruptible(
+    auto coll_root = co_await tm.read_collection_root(t);
+    auto coll_node = co_await collection_manager.get_coll_node(coll_root, t
+    ).handle_error_interruptible(
       getsuper_iertr::pass_further{},
       crimson::ct_error::assert_all(
         "SeastoreNodeExtentManager::get_super: unexpected error reading "
-        "collection node")
-    ).si_then([this, &t, &tracker](auto coll_node) {
-      auto &value = coll_node->get_value(cid);
-      SUBTRACET(seastore_onode, "coll {} got root {}", t, cid, value.onode_root);
-      return Super::URef(new SeastoreSuper(
-        t, tracker, value.onode_root, tm, cid, coll_node, value.bits));
-    });
+        "collection node"));
+    if (!coll_node->contains(cid)) {
+      SUBDEBUGT(seastore_onode, "coll {} does not exist", t, cid);
+      co_return Super::URef();
+    }
+    auto &value = coll_node->get_value(cid);
+    SUBTRACET(seastore_onode, "coll {} got root {}", t, cid, value.onode_root);
+    co_return Super::URef(new SeastoreSuper(
+      t, tracker, value.onode_root, tm, cid, coll_node, value.bits));
   }
 
   std::ostream& print(std::ostream& os) const override {

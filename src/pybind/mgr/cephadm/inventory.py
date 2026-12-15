@@ -1,12 +1,14 @@
 import datetime
 import enum
-from copy import copy
+import hashlib
+from copy import copy, deepcopy
 import ipaddress
 import itertools
 import json
 import logging
 import math
 import socket
+import time
 from typing import TYPE_CHECKING, Dict, List, Iterator, Optional, Any, Tuple, Set, Mapping, cast, \
     NamedTuple, Type, ValuesView, Union
 
@@ -41,6 +43,35 @@ HOST_CACHE_PREFIX = "host."
 SPEC_STORE_PREFIX = "spec."
 AGENT_CACHE_PREFIX = 'agent.'
 NODE_PROXY_CACHE_PREFIX = 'node_proxy'
+
+
+def _timed_set_store(mgr: 'CephadmOrchestrator', key: str, value: Optional[str], category: str) -> None:
+    """Persist a cache entry and attribute its latency to Phase-0 agent stats.
+
+    Only the host/device/agent cache persistence call sites use this helper. This
+    intentionally avoids wrapping mgr.set_store() globally, so unrelated cephadm
+    store traffic cannot skew the agent metadata measurements.
+    """
+    stats = getattr(mgr, 'agent_metadata_stats', None)
+    if not stats:
+        mgr.set_store(key, value)
+        return
+
+    start = time.monotonic()
+    error = False
+    try:
+        mgr.set_store(key, value)
+    except Exception:
+        error = True
+        raise
+    finally:
+        stats.record_store(category, time.monotonic() - start, error=error)
+
+
+def _record_store_skipped(mgr: 'CephadmOrchestrator', category: str) -> None:
+    stats = getattr(mgr, 'agent_metadata_stats', None)
+    if stats:
+        stats.record_store_skipped(category)
 
 
 class HostCacheStatus(enum.Enum):
@@ -312,6 +343,17 @@ class Inventory:
     def all_specs(self) -> List[HostSpec]:
         return [self.spec_from_dict(v) for v in list(self._inventory.values())]
 
+    def get_spec(self, host: str) -> Optional[HostSpec]:
+        """
+        Return the HostSpec of one host: the same spec all_specs() returns
+        for it, without building one for every host. ``host`` must be the
+        name the host is stored under; returns None for any other name.
+        """
+        info = self._inventory.get(host)
+        if info is None:
+            return None
+        return self.spec_from_dict(info)
+
     def get_host_with_state(self, state: str = "") -> List[str]:
         """return a list of host names in a specific state"""
         return [h for h in list(self._inventory) if self._inventory[h].get("status", "").lower() == state]
@@ -327,6 +369,18 @@ class SpecDescription(NamedTuple):
     deleted: Optional[Tuple[datetime.datetime, bool]]
 
 
+def spec_snapshot(spec: ServiceSpec) -> dict[str, Any]:
+    """Return a detached, json-normalized copy of *spec*.
+
+    Round-tripping through json makes the snapshot independent of the
+    live spec object (including nested fields) and makes it directly
+    comparable with a snapshot loaded back from the mon store. The copy
+    of an rgw spec has update_endpoints as cephadm left it: it is reset
+    to false once the endpoints were updated.
+    """
+    return cast(dict[str, Any], json.loads(json.dumps(spec.to_json())))
+
+
 class SpecStore():
     def __init__(self, mgr):
         # type: (CephadmOrchestrator) -> None
@@ -338,6 +392,17 @@ class SpecStore():
         self.spec_deleted = {}  # type: Dict[str, Tuple[datetime.datetime, bool]]
         self.spec_preview = {}  # type: Dict[str, ServiceSpec]
         self._needs_configuration: Dict[str, bool] = {}
+        # service_name -> json snapshot of the last spec that was fully applied.
+        # Kept as a detached json copy so later in-place mutations of the
+        # live spec (e.g. set_unmanaged) can't alter the recorded state.
+        self._last_working_specs: dict[str, dict[str, Any]] = {}
+        # service_name -> {'spec': snapshot of a revision whose daemons failed
+        # to start, 'daemons': {daemon name: time it failed to start}}
+        self._start_failed_specs: dict[str, dict[str, Any]] = {}
+        # service_name -> snapshot of the revision serve() is applying now, so
+        # a daemon that fails to start marks that revision and not a newer one
+        # applied during a long deploy
+        self.applying: dict[str, dict[str, Any]] = {}
 
     @property
     def all_specs(self) -> Mapping[str, ServiceSpec]:
@@ -399,6 +464,31 @@ class SpecStore():
                 self._specs[service_name] = spec
                 self.spec_created[service_name] = created
 
+                if 'last_working_spec' in j:
+                    try:
+                        # validate it, but keep the detached json snapshot.
+                        # from_json() may modify nested dicts of its input
+                        # in place (e.g. DriveGroupSpec), so pass a copy.
+                        snapshot = j['last_working_spec']
+                        ServiceSpec.from_json(deepcopy(snapshot))
+                        self._last_working_specs[service_name] = snapshot
+                    except Exception as e:
+                        self.mgr.log.warning(
+                            'unable to load last_working_spec for %s: %s' % (service_name, e)
+                        )
+
+                if 'start_failed_spec' in j:
+                    try:
+                        failed = j['start_failed_spec']
+                        ServiceSpec.from_json(deepcopy(failed['spec']))
+                        for t in failed['daemons'].values():
+                            str_to_datetime(t)
+                        self._start_failed_specs[service_name] = failed
+                    except Exception as e:
+                        self.mgr.log.warning(
+                            'unable to load start_failed_spec for %s: %s' % (service_name, e)
+                        )
+
                 if 'deleted' in j:
                     deleted_ts = str_to_datetime(cast(str, j['deleted']))
                     force_delete_data = cast(
@@ -457,7 +547,7 @@ class SpecStore():
         self._rank_maps[name] = rank_map
         self._save(name)
 
-    def _save(self, name: str) -> None:
+    def _save(self, name: str, emit_event: bool = True) -> None:
         data: Dict[str, Any] = {
             'spec': self._specs[name].to_json(),
         }
@@ -471,14 +561,18 @@ class SpecStore():
             data['force_delete_data'] = force_delete_data
         if name in self._needs_configuration:
             data['needs_configuration'] = self._needs_configuration[name]
-
+        if name in self._last_working_specs:
+            data['last_working_spec'] = self._last_working_specs[name]
+        if name in self._start_failed_specs:
+            data['start_failed_spec'] = self._start_failed_specs[name]
         self.mgr.set_store(
             SPEC_STORE_PREFIX + name,
             json.dumps(data, sort_keys=True),
         )
-        self.mgr.events.for_service(self._specs[name],
-                                    OrchestratorEvent.INFO,
-                                    'service was created')
+        if emit_event:
+            self.mgr.events.for_service(self._specs[name],
+                                        OrchestratorEvent.INFO,
+                                        'service was created')
 
     def _save_certs_and_keys(self, spec: ServiceSpec) -> None:
         if spec.service_type == 'rgw':
@@ -586,6 +680,25 @@ class SpecStore():
         self.save(self._specs[service_name], update_create=False)
         return True
 
+    def undelete(self, service_name: str) -> bool:
+        """
+        Cancel the pending removal of a service.
+
+        After `rm()`, a spec stays in the store, marked deleted, until all its
+        daemons are gone and `_purge_deleted_services()` drops it. While it is
+        marked, `save()` keeps the mark: the spec is not reconciled and its
+        daemons are removed as orphans. Callers that apply the service again
+        must call this first.
+
+        Returns True if a pending removal was cancelled.
+        """
+        if service_name not in self.spec_deleted:
+            return False
+        del self.spec_deleted[service_name]
+        if service_name in self._specs:
+            self._save(service_name)
+        return True
+
     def finally_rm(self, service_name):
         # type: (str) -> bool
         found = service_name in self._specs
@@ -598,6 +711,9 @@ class SpecStore():
                 del self.spec_deleted[service_name]
             if service_name in self._needs_configuration:
                 del self._needs_configuration[service_name]
+            if service_name in self._last_working_specs:
+                del self._last_working_specs[service_name]
+            self._start_failed_specs.pop(service_name, None)
             self.mgr.set_store(SPEC_STORE_PREFIX + service_name, None)
         return found
 
@@ -639,6 +755,67 @@ class SpecStore():
             self._save(name)
         else:
             self.mgr.log.warning(f'Attempted to mark unknown service "{name}" as needing configuration')
+
+    def get_last_working_spec(self, name: str) -> Optional[ServiceSpec]:
+        """Return the last successfully applied spec for *name*, or None."""
+        snapshot = self._last_working_specs.get(name)
+        if snapshot is None:
+            return None
+        # from_json() may modify nested dicts of its input in place
+        # (e.g. DriveGroupSpec replaces data_devices with DeviceSelection),
+        # which would corrupt the stored snapshot. Always pass a copy.
+        return ServiceSpec.from_json(deepcopy(snapshot))
+
+    def mark_last_working_spec(self, name: str, snapshot: dict[str, Any]) -> None:
+        """Record *snapshot* (see spec_snapshot()) as the last working spec of *name*.
+
+        The caller passes the snapshot of the exact spec revision that was
+        applied, so a spec submitted while that apply was in flight is never
+        recorded by mistake. Only persisted when the snapshot changes, to
+        avoid a mon store write per service on every serve loop pass.
+        """
+        if name not in self._specs or name in self.spec_deleted:
+            self.mgr.log.debug(
+                f'Not recording last working spec for unknown or deleted service "{name}"'
+            )
+            return
+        failed = self._start_failed_specs.get(name)
+        if snapshot == self._last_working_specs.get(name) or (failed and failed['spec'] == snapshot):
+            return
+        self._last_working_specs[name] = snapshot
+        self._save(name, emit_event=False)
+        self.mgr.log.info(f'SpecStore: recorded last working spec for {name}')
+
+    def mark_start_failed(self, name: str, daemon_name: str) -> None:
+        """*daemon_name* of the revision of *name* being applied failed to start.
+
+        cephadm reports a failed "systemctl start" as a deployed daemon, so
+        no error is raised. The revision is not recorded as the last working
+        spec until each such daemon is running again or removed.
+        """
+        if name not in self._specs:
+            return
+        snapshot = self.applying.get(name) or spec_snapshot(self._specs[name])
+        failed = self._start_failed_specs.get(name)
+        if not failed or failed['spec'] != snapshot:
+            failed = self._start_failed_specs[name] = {'spec': snapshot, 'daemons': {}}
+        failed['daemons'][daemon_name] = datetime_to_str(datetime_now())
+        self._save(name, emit_event=False)
+
+    def start_failed_daemons(self, name: str) -> dict[str, datetime.datetime]:
+        failed = self._start_failed_specs.get(name)
+        return {d: str_to_datetime(t) for d, t in failed['daemons'].items()} if failed else {}
+
+    def clear_start_failed(self, name: str, daemon_name: str) -> None:
+        """*daemon_name* is running again or was removed."""
+        failed = self._start_failed_specs.get(name)
+        if not failed or daemon_name not in failed['daemons']:
+            return
+        del failed['daemons'][daemon_name]
+        if not failed['daemons']:
+            del self._start_failed_specs[name]
+        if name in self._specs:
+            self._save(name, emit_event=False)
 
     def mark_configured(self, name: str) -> None:
         if name in self._specs:
@@ -893,7 +1070,12 @@ class HostCache():
         self.last_network_update = {}   # type: Dict[str, datetime.datetime]
         self.last_device_update = {}   # type: Dict[str, datetime.datetime]
         self.last_device_change = {}   # type: Dict[str, datetime.datetime]
+        # host -> digest of the device list last written to the store
+        self._persisted_devices_digest = {}  # type: Dict[str, str]
         self.last_tuned_profile_update = {}  # type: Dict[str, datetime.datetime]
+        # names of the tuned profiles last reconciled on each host; used to
+        # skip listing /etc/sysctl.d for stray profiles when nothing changed
+        self.tuned_profile_names: Dict[str, List[str]] = {}
         self.daemon_refresh_queue = []  # type: List[str]
         self.device_refresh_queue = []  # type: List[str]
         self.network_refresh_queue = []  # type: List[str]
@@ -907,6 +1089,7 @@ class HostCache():
         self.registry_login_queue: Set[str] = set()
 
         self.scheduled_daemon_actions: Dict[str, Dict[str, str]] = {}
+        self.scheduled_daemon_action_forces: Dict[str, Dict[str, bool]] = {}
 
         self.metadata_up_to_date = {}  # type: Dict[str, bool]
 
@@ -989,8 +1172,13 @@ class HostCache():
                 if 'last_tuned_profile_update' in j:
                     self.last_tuned_profile_update[host] = str_to_datetime(
                         j['last_tuned_profile_update'])
+                if 'tuned_profile_names' in j:
+                    self.tuned_profile_names[host] = j['tuned_profile_names']
                 self.registry_login_queue.add(host)
                 self.scheduled_daemon_actions[host] = j.get('scheduled_daemon_actions', {})
+                self.scheduled_daemon_action_forces[host] = j.get(
+                    'scheduled_daemon_action_forces', {}
+                )
                 self.metadata_up_to_date[host] = j.get('metadata_up_to_date', False)
 
                 if needs_save:
@@ -1230,6 +1418,8 @@ class HostCache():
             j['last_device_change'] = datetime_to_str(self.last_device_change[host])
         if host in self.last_tuned_profile_update:
             j['last_tuned_profile_update'] = datetime_to_str(self.last_tuned_profile_update[host])
+        if host in self.tuned_profile_names:
+            j['tuned_profile_names'] = self.tuned_profile_names[host]
         if host in self.daemons:
             for name, dd in list(self.daemons[host].items()):
                 j['daemons'][name] = dd.to_json()
@@ -1254,12 +1444,26 @@ class HostCache():
             j['last_client_files'] = dict(self.last_client_files[host])
         if host in self.scheduled_daemon_actions:
             j['scheduled_daemon_actions'] = dict(self.scheduled_daemon_actions[host])
+        if host in self.scheduled_daemon_action_forces:
+            j['scheduled_daemon_action_forces'] = dict(
+                self.scheduled_daemon_action_forces[host]
+            )
         if host in self.metadata_up_to_date:
             j['metadata_up_to_date'] = self.metadata_up_to_date[host]
         if host in self.devices:
             self.save_host_devices(host)
 
-        self.mgr.set_store(HOST_CACHE_PREFIX + host, json.dumps(j))
+        _timed_set_store(self.mgr, HOST_CACHE_PREFIX + host, json.dumps(j), 'host')
+
+    @staticmethod
+    def _devices_digest(devs: List[Dict[str, Any]], cache_size: Optional[int]) -> str:
+        # 'created' is set to the time a report was parsed, so it changes on
+        # every refresh even when the devices don't. Device.__eq__ ignores it
+        # for the same reason. The entry size limit decides the sharding, so
+        # it is part of the digest too.
+        stable = [{k: v for k, v in d.items() if k != 'created'} for d in devs]
+        payload = json.dumps([cache_size, stable], sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
     def save_host_devices(self, host: str) -> None:
         host = normalize_hostname(host)
@@ -1276,6 +1480,15 @@ class HostCache():
 
         dev_cache_counter: int = 0
         cache_size: int = self.mgr.get_foreign_ceph_option('mon', 'mon_config_key_max_entry_size')
+
+        # save_host() runs on every agent report and refresh, while the
+        # device list rarely changes. Skip the write when the store already
+        # holds the same devices.
+        digest = self._devices_digest(devs, cache_size)
+        if self._persisted_devices_digest.get(host) == digest:
+            _record_store_skipped(self.mgr, 'devices')
+            return
+
         if cache_size is not None and cache_size != 0 and byte_len(json.dumps(devs)) > cache_size - 1024:
             # no guarantee all device entries take up the same amount of space
             # splitting it up so there's one more entry than we need should be fairly
@@ -1288,12 +1501,22 @@ class HostCache():
                 dev_dict: Dict[str, Any] = {'devices': dev_list}
                 if dev_cache_counter == 0:
                     dev_dict.update({'entries': len(dev_lists)})
-                self.mgr.set_store(HOST_CACHE_PREFIX + host + '.devices.'
-                                   + str(dev_cache_counter), json.dumps(dev_dict))
+                _timed_set_store(
+                    self.mgr,
+                    HOST_CACHE_PREFIX + host + '.devices.' + str(dev_cache_counter),
+                    json.dumps(dev_dict),
+                    'devices',
+                )
                 dev_cache_counter += 1
         else:
-            self.mgr.set_store(HOST_CACHE_PREFIX + host + '.devices.'
-                               + str(dev_cache_counter), json.dumps({'devices': devs, 'entries': 1}))
+            _timed_set_store(
+                self.mgr,
+                HOST_CACHE_PREFIX + host + '.devices.' + str(dev_cache_counter),
+                json.dumps({'devices': devs, 'entries': 1}),
+                'devices',
+            )
+        # only after every entry was written: a failed write retries next time
+        self._persisted_devices_digest[host] = digest
 
     def load_host_devices(self, host: str) -> List[inventory.Device]:
         dev_cache_counter: int = 0
@@ -1351,12 +1574,17 @@ class HostCache():
             del self.last_network_update[host]
         if host in self.last_device_change:
             del self.last_device_change[host]
+        self._persisted_devices_digest.pop(host, None)
         if host in self.last_tuned_profile_update:
             del self.last_tuned_profile_update[host]
+        if host in self.tuned_profile_names:
+            del self.tuned_profile_names[host]
         if host in self.daemon_config_deps:
             del self.daemon_config_deps[host]
         if host in self.scheduled_daemon_actions:
             del self.scheduled_daemon_actions[host]
+        if host in self.scheduled_daemon_action_forces:
+            del self.scheduled_daemon_action_forces[host]
         if host in self.last_client_files:
             del self.last_client_files[host]
         self.mgr.set_store(HOST_CACHE_PREFIX + host, None)
@@ -1374,13 +1602,7 @@ class HostCache():
         ``_apply_all_specs()`` was called. thus we end up with a hosts
         where daemons might be running, but we have not yet detected them.
         """
-        return [
-            h for h in self.mgr.inventory.all_specs()
-            if (
-                self.host_had_daemon_refresh(h.hostname)
-                and SpecialHostLabels.DRAIN_DAEMONS not in h.labels
-            )
-        ]
+        return [h for h in self.mgr.inventory.all_specs() if self._is_schedulable(h)]
 
     def get_conf_keyring_available_hosts(self) -> List[HostSpec]:
         """
@@ -1420,9 +1642,7 @@ class HostCache():
         Returns all hosts that have the drain daemons label (SpecialHostLabels.DRAIN_DAEMONS)
         and therefore should have no daemons placed on them, but are potentially still reachable
         """
-        return [
-            h for h in self.mgr.inventory.all_specs() if SpecialHostLabels.DRAIN_DAEMONS in h.labels
-        ]
+        return [h for h in self.mgr.inventory.all_specs() if self._is_draining(h)]
 
     def get_conf_keyring_draining_hosts(self) -> List[HostSpec]:
         """
@@ -1443,25 +1663,45 @@ class HostCache():
         we still want to count daemons that exist on these hosts toward the
         placement so daemons on these hosts aren't just moved elsewhere
         """
-        return [
-            h for h in self.mgr.inventory.all_specs()
-            if (
-                h.status.lower() in ['maintenance', 'offline']
-                or h.hostname in self.mgr.offline_hosts
-            )
-        ]
+        return [h for h in self.mgr.inventory.all_specs() if self._is_unreachable(h)]
+
+    def _is_schedulable(self, h: HostSpec) -> bool:
+        return (
+            self.host_had_daemon_refresh(h.hostname)
+            and SpecialHostLabels.DRAIN_DAEMONS not in h.labels
+        )
+
+    def _is_draining(self, h: HostSpec) -> bool:
+        return SpecialHostLabels.DRAIN_DAEMONS in h.labels
+
+    def _is_unreachable(self, h: HostSpec) -> bool:
+        return (
+            h.status.lower() in ['maintenance', 'offline']
+            or h.hostname in self.mgr.offline_hosts
+        )
+
+    def _host_spec(self, hostname: str) -> Optional[HostSpec]:
+        # Look up one host instead of building the full host list: these
+        # checks run once per host in the serve loop and per agent report.
+        spec = self.mgr.inventory.get_spec(hostname)
+        if spec is None or spec.hostname != hostname:
+            return None
+        return spec
 
     def is_host_unreachable(self, hostname: str) -> bool:
-        # take hostname and return if it matches the hostname of an unreachable host
-        return hostname in [h.hostname for h in self.get_unreachable_hosts()]
+        # same result as: hostname in [h.hostname for h in self.get_unreachable_hosts()]
+        spec = self._host_spec(hostname)
+        return spec is not None and self._is_unreachable(spec)
 
     def is_host_schedulable(self, hostname: str) -> bool:
-        # take hostname and return if it matches the hostname of a schedulable host
-        return hostname in [h.hostname for h in self.get_schedulable_hosts()]
+        # same result as: hostname in [h.hostname for h in self.get_schedulable_hosts()]
+        spec = self._host_spec(hostname)
+        return spec is not None and self._is_schedulable(spec)
 
     def is_host_draining(self, hostname: str) -> bool:
-        # take hostname and return if it matches the hostname of a draining host
-        return hostname in [h.hostname for h in self.get_draining_hosts()]
+        # same result as: hostname in [h.hostname for h in self.get_draining_hosts()]
+        spec = self._host_spec(hostname)
+        return spec is not None and self._is_draining(spec)
 
     def get_facts(self, host: str) -> Dict[str, Any]:
         host = normalize_hostname(host)
@@ -1552,7 +1792,8 @@ class HostCache():
         if host:
             host = normalize_hostname(host)
         daemons = list(self.daemons[host].values()) if host else self._get_daemons()
-        return [d for d in daemons if d.daemon_type in service_to_daemon_types(service_type)]
+        daemon_types = service_to_daemon_types(service_type)
+        return [d for d in daemons if d.daemon_type in daemon_types]
 
     def get_daemons_by_daemon_type(self, daemon_type: str, host: str = '') -> List[orchestrator.DaemonDescription]:
         """Return all daemons whose ``daemon_type`` matches *daemon_type*.
@@ -1753,12 +1994,20 @@ class HostCache():
         return True
 
     def all_host_metadata_up_to_date(self) -> bool:
-        if [h for h in self.get_hosts() if (not self.host_metadata_up_to_date(h) and not self.is_host_unreachable(h))]:
-            # this function is primarily for telling if it's safe to try and apply a service
-            # spec. Since offline/maintenance hosts aren't considered in that process anyway
-            # we don't want to return False if the host without up-to-date metadata is in one
-            # of those two categories.
-            return False
+        # this function is primarily for telling if it's safe to try and apply a service
+        # spec. Since offline/maintenance hosts aren't considered in that process anyway
+        # we don't want to return False if the host without up-to-date metadata is in one
+        # of those two categories.
+        # Build the set of unreachable hosts only once, and only if a host
+        # is out of date: in steady state every host is up to date.
+        unreachable: Optional[Set[str]] = None
+        for h in self.get_hosts():
+            if self.host_metadata_up_to_date(h):
+                continue
+            if unreachable is None:
+                unreachable = {spec.hostname for spec in self.get_unreachable_hosts()}
+            if h not in unreachable:
+                return False
         return True
 
     def add_daemon(self, host, dd):
@@ -1788,7 +2037,7 @@ class HostCache():
         return all((self.host_had_daemon_refresh(h) or h in self.mgr.offline_hosts)
                    for h in self.get_hosts())
 
-    def schedule_daemon_action(self, host: str, daemon_name: str, action: str) -> None:
+    def schedule_daemon_action(self, host: str, daemon_name: str, action: str, force: bool = False) -> None:
         assert not daemon_name.startswith('ha-rgw.')
         host = normalize_hostname(host)
         priorities = {
@@ -1800,6 +2049,10 @@ class HostCache():
             'rotate-key': 6,
         }
         existing_action = self.scheduled_daemon_actions.get(host, {}).get(daemon_name, None)
+        existing_force = self.scheduled_daemon_action_forces.get(
+            host, {}
+        ).get(daemon_name, False)
+
         if existing_action and priorities[existing_action] > priorities[action]:
             logger.debug(
                 f'skipping {action}ing {daemon_name}, cause {existing_action} already scheduled.')
@@ -1808,6 +2061,24 @@ class HostCache():
         if host not in self.scheduled_daemon_actions:
             self.scheduled_daemon_actions[host] = {}
         self.scheduled_daemon_actions[host][daemon_name] = action
+
+        if force and action == 'redeploy':
+            self.scheduled_daemon_action_forces.setdefault(host, {})[
+                daemon_name
+            ] = True
+        elif not (
+            action == 'redeploy'
+            and existing_action == 'redeploy'
+            and existing_force
+        ):
+            self.scheduled_daemon_action_forces.get(host, {}).pop(
+                daemon_name, None
+            )
+            if (
+                host in self.scheduled_daemon_action_forces
+                and not self.scheduled_daemon_action_forces[host]
+            ):
+                del self.scheduled_daemon_action_forces[host]
 
     def rm_scheduled_daemon_action(self, host: str, daemon_name: str) -> bool:
         host = normalize_hostname(host)
@@ -1818,12 +2089,31 @@ class HostCache():
                 found = True
             if not self.scheduled_daemon_actions[host]:
                 del self.scheduled_daemon_actions[host]
+
+        if host in self.scheduled_daemon_action_forces:
+            self.scheduled_daemon_action_forces[host].pop(
+                daemon_name, None
+            )
+            if not self.scheduled_daemon_action_forces[host]:
+                del self.scheduled_daemon_action_forces[host]
+
         return found
 
     def get_scheduled_daemon_action(self, host: str, daemon: str) -> Optional[str]:
         assert not daemon.startswith('ha-rgw.')
         host = normalize_hostname(host)
         return self.scheduled_daemon_actions.get(host, {}).get(daemon)
+
+    def get_scheduled_daemon_action_force(
+        self,
+        host: str,
+        daemon: str,
+    ) -> bool:
+        assert not daemon.startswith('ha-rgw.')
+        host = normalize_hostname(host)
+        return self.scheduled_daemon_action_forces.get(
+            host, {}
+        ).get(daemon, False)
 
     def get_host_network_ips(self, host: str) -> List[str]:
         host = normalize_hostname(host)
@@ -2083,6 +2373,8 @@ class AgentCache():
         self.agent_keys = {}  # type: Dict[str, str]
         self.agent_ports = {}  # type: Dict[str, int]
         self.sending_agent_message = {}  # type: Dict[str, bool]
+        # host -> value last written to the store for that agent
+        self._persisted_agent = {}  # type: Dict[str, str]
 
     def load(self):
         # type: () -> None
@@ -2102,8 +2394,10 @@ class AgentCache():
                     conf_deps['last_config'] = str_to_datetime(conf_deps['last_config'])
                 self.agent_config_deps[host] = conf_deps
                 self.agent_counter[host] = int(j.get('agent_counter', 1))
-                self.agent_timestamp[host] = str_to_datetime(
-                    j.get('agent_timestamp', datetime_to_str(datetime_now())))
+                # Older releases persisted 'agent_timestamp' on every report.
+                # It is no longer written, so a stored value can be arbitrarily
+                # old: ignore it. _agent_down() starts the clock for a host
+                # with no timestamp, as it did after a failover before.
                 self.agent_keys[host] = str(j.get('agent_keys', ''))
                 agent_port = int(j.get('agent_ports', 0))
                 if agent_port:
@@ -2135,10 +2429,48 @@ class AgentCache():
             j['agent_keys'] = self.agent_keys[host]
         if host in self.agent_ports:
             j['agent_ports'] = self.agent_ports[host]
-        if host in self.agent_timestamp:
-            j['agent_timestamp'] = datetime_to_str(self.agent_timestamp[host])
 
-        self.mgr.set_store(AGENT_CACHE_PREFIX + host, json.dumps(j))
+        # save_agent() runs on every agent report. The last-report time is not
+        # persisted (it would make every report a mon write), so in steady
+        # state nothing here changes and the write is skipped.
+        value = json.dumps(j)
+        if self._persisted_agent.get(host) == value:
+            _record_store_skipped(self.mgr, 'agent')
+            return
+        _timed_set_store(self.mgr, AGENT_CACHE_PREFIX + host, value, 'agent')
+        self._persisted_agent[host] = value
+
+    def rm_agent(self, host: str) -> None:
+        """
+        Forget everything about the agent on `host`, in memory and in the
+        store. Called when the agent daemon or the host is removed, so a
+        later agent on that host starts from scratch (keyring, counter,
+        listener port) instead of inheriting stale state.
+        """
+        host = normalize_hostname(host)
+        for d in self._per_host_maps():
+            d.pop(host, None)
+        self.mgr.set_store(AGENT_CACHE_PREFIX + host, None)
+        # The stored entry is gone: forget what was last written, so the
+        # next save_agent() for this host is not skipped as unchanged.
+        self._persisted_agent.pop(host, None)
+
+    def rm_all_agents(self) -> None:
+        hosts: Set[str] = set()
+        for d in self._per_host_maps():
+            hosts.update(d.keys())
+        for host in hosts:
+            self.rm_agent(host)
+
+    def _per_host_maps(self) -> List[Dict[str, Any]]:
+        return [
+            self.agent_config_deps,
+            self.agent_counter,
+            self.agent_timestamp,
+            self.agent_keys,
+            self.agent_ports,
+            self.sending_agent_message,
+        ]
 
     def update_agent_config_deps(self, host: str, deps: List[str], stamp: datetime.datetime) -> None:
         self.agent_config_deps[host] = {

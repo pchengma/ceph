@@ -2423,6 +2423,7 @@ void MDSRankDispatcher::handle_mds_map(
 	    // -> stopped (missing) -> starting -> active
 	    restart.insert(r);
 	    mdcache->migrator->handle_mds_failure_or_stop(r);
+	    mdcache->drop_stray_requests_to(r);
 	    if (mdsmap->get_tableserver() == whoami)
 	      snapserver->handle_mds_failure_or_stop(r);
 	  }
@@ -2609,6 +2610,7 @@ void MDSRankDispatcher::handle_mds_map(
     for (const auto& r : stopped)
       if (oldstopped.count(r) == 0) {     // newly so?
 	mdcache->migrator->handle_mds_failure_or_stop(r);
+	mdcache->drop_stray_requests_to(r);
 	if (mdsmap->get_tableserver() == whoami)
 	  snapserver->handle_mds_failure_or_stop(r);
       }
@@ -2674,6 +2676,7 @@ void MDSRank::handle_mds_failure(mds_rank_t who)
   dout(5) << "handle_mds_failure mds." << who << dendl;
 
   mdcache->handle_mds_failure(who);
+  mdcache->drop_stray_requests_to(who);
 
   if (mdsmap->get_tableserver() == whoami)
     snapserver->handle_mds_failure_or_stop(who);
@@ -3851,6 +3854,9 @@ void MDSRank::create_logger()
                             "OpenIno backtrace fetchings");
     mds_plb.add_u64_counter(l_mds_openino_peer_discover, "openino_peer_discover",
                             "OpenIno peer inode discovers");
+    mds_plb.add_u64_counter(l_mds_closed_session_caps_skipped,
+                            "closed_session_caps_skipped",
+                            "Caps not issued or reconnected to closed sessions");
 
     // scrub stats
     mds_plb.add_u64(l_mds_scrub_backtrace_fetch, "scrub_backtrace_fetch",
@@ -4201,6 +4207,7 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_cap_acquisition_throttle_retry_request_time",
     "mds_cap_revoke_eviction_timeout",
     "mds_debug_subtrees",
+    "mds_defer_rejoin_send_for_testing",
     "mds_dir_max_entries",
     "mds_dir_prefetch",
     "mds_dir_prefetch_backend",
@@ -4233,6 +4240,8 @@ std::vector<std::string> MDSRankDispatcher::get_tracked_keys()
     "mds_log_max_events",
     "mds_log_max_segments",
     "mds_log_pause",
+    "mds_log_safe_batch_max",
+    "mds_log_safe_batch_max_us",
     "mds_log_skip_corrupt_events",
     "mds_log_skip_unbounded_events",
     "mds_log_trim_decay_rate",

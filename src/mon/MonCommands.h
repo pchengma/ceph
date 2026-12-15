@@ -204,6 +204,13 @@ COMMAND("auth get-or-create-pending "
 	"name=entity,type=CephString",
 	"generate and/or retrieve existing pending key (rotated into place on first use)",
 	"auth", "rwx")
+COMMAND("auth rotate-pending"
+	" name=entity,type=CephString"
+        " --"
+	" name=key_type,type=CephString,req=false"
+        ,
+	"generate and/or retrieve existing pending key for entity",
+	"auth", "rwx")
 COMMAND("auth clear-pending "
 	"name=entity,type=CephString",
 	"clear pending key",
@@ -915,14 +922,14 @@ COMMAND("osd erasure-code-profile ls",
 COMMAND("osd set "
 	"name=key,type=CephChoices,strings=full|pause|noup|nodown|"
 	"noout|noin|nobackfill|norebalance|norecover|noscrub|nodeep-scrub|"
-	"notieragent|nosnaptrim|pglog_hardlimit|noautoscale "
+	"notieragent|nosnaptrim|pglog_hardlimit|noautoscale,n=N "
         "name=yes_i_really_mean_it,type=CephBool,req=false",
-	"set <key>", "osd", "rw")
+	"set <key> [<key>...]", "osd", "rw")
 COMMAND("osd unset "
 	"name=key,type=CephChoices,strings=full|pause|noup|nodown|"\
 	"noout|noin|nobackfill|norebalance|norecover|noscrub|nodeep-scrub|"
-	"notieragent|nosnaptrim|noautoscale",
-	"unset <key>", "osd", "rw")
+	"notieragent|nosnaptrim|noautoscale,n=N",
+	"unset <key> [<key>...]", "osd", "rw")
 COMMAND("osd require-osd-release "\
 	"name=release,type=CephChoices,strings=octopus|pacific|quincy|reef|squid|tentacle|umbrella|vampire "
         "name=yes_i_really_mean_it,type=CephBool,req=false",

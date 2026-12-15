@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import ipaddress
 import hashlib
@@ -5,6 +6,7 @@ import json
 import logging
 import uuid
 import os
+import time
 from collections import defaultdict
 from typing import TYPE_CHECKING, Optional, List, cast, Dict, Any, Union, Tuple, Set, \
     DefaultDict, Callable
@@ -28,6 +30,7 @@ from orchestrator import OrchestratorError, set_exception_subject, OrchestratorE
 from cephadm.services.cephadmservice import CephadmDaemonDeploySpec, DaemonDeployContext
 from cephadm.schedule import HostAssignment, HostSelector
 from cephadm.autotune import MemoryAutotuner
+from cephadm.inventory import spec_snapshot
 from cephadm.utils import forall_hosts, cephadmNoImage, is_repo_digest, \
     CephadmNoImage, CEPH_TYPES, ContainerInspectInfo, SpecialHostLabels, \
     build_ceph_volume_cmd
@@ -36,6 +39,7 @@ from mgr_util import format_bytes
 from cephadm.services.service_registry import service_registry
 from cephadm.services.nfs import NFSService
 from cephadm.services.ingress import IngressService
+from cephadm.services.nvmeof import NvmeofService
 
 from . import utils
 from . import exchange
@@ -46,11 +50,31 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-REQUIRES_POST_ACTIONS = ['grafana', 'iscsi', 'prometheus', 'alertmanager', 'rgw', 'nvmeof', 'mgmt-gateway']
+REQUIRES_POST_ACTIONS = ['grafana', 'iscsi', 'prometheus', 'alertmanager', 'rgw', 'nvmeof', 'mgmt-gateway', 'jaeger']
 # Daemons not systemd-enabled on deploy, mgr start them when not user stopped
 DISABLED_SERVICES = ['nfs', 'keepalived']
 
 CEPHADM_EXE = ssh.RemoteExecutable('/usr/bin/cephadm')
+DAEMON_RETRY_INTERVAL_SECONDS = 10
+
+
+class _PhaseTimer:
+    """Wall-clock time of the steps of a remote cephadm call (SSH
+    connection, command, cephadm binary check and copy), for the log."""
+
+    def __init__(self) -> None:
+        self._start = self._last = time.monotonic()
+        self.phases: List[Tuple[str, float]] = []
+
+    def mark(self, phase: str) -> None:
+        now = time.monotonic()
+        self.phases.append((phase, now - self._last))
+        self._last = now
+
+    def summary(self) -> str:
+        total = time.monotonic() - self._start
+        steps = ', '.join(f'{phase} {secs:.2f}s' for phase, secs in self.phases)
+        return f'{total:.2f}s ({steps})'
 
 
 class CephadmServe:
@@ -69,6 +93,13 @@ class CephadmServe:
         self.mgr: "CephadmOrchestrator" = mgr
         self.log = logger
         self.last_certificates_check: Optional[datetime.datetime] = None
+        self._daemon_retry_requested = False
+        # Per serve-loop-pass bookkeeping used to record the last spec that was
+        # fully applied (``ceph orch spec last-success get``).
+        # service_name -> snapshot of the spec revision that was applied
+        self._applied_spec_snapshots: dict[str, dict[str, Any]] = {}
+        # services whose apply was skipped or failed in this pass
+        self._incomplete_specs: set[str] = set()
 
     def serve(self) -> None:
         """
@@ -81,6 +112,7 @@ class CephadmServe:
 
         while self.mgr.run:
             self.log.debug("serve loop start")
+            self._daemon_retry_requested = False
 
             try:
 
@@ -113,10 +145,21 @@ class CephadmServe:
                     if self.mgr.migration.is_migration_ongoing():
                         continue
 
+                    # Must run before _apply_all_services(): only an active
+                    # agent spec is applied, and use_agent owns that spec.
+                    if self.mgr.agent_helpers._handle_use_agent_setting():
+                        continue
+
                     if self._apply_all_services():
                         continue  # did something, refresh
 
                     self._check_daemons()
+
+                    try:
+                        self._record_last_working_specs()
+                    except Exception as e:
+                        # a reporting feature must not stop the serve loop
+                        self.log.exception(f'Failed to record last working specs: {e}')
 
                     self._check_certificates()
 
@@ -125,9 +168,6 @@ class CephadmServe:
                     self._check_for_moved_osds()
 
                     self._retry_failed_operations()
-
-                    if self.mgr.agent_helpers._handle_use_agent_setting():
-                        continue
 
                     if self.mgr.node_proxy_service.handle_hw_monitoring_setting():
                         continue
@@ -181,11 +221,18 @@ class CephadmServe:
         ]
         if self.mgr.use_agent:
             # _agent_down() only runs once per serve loop, so cap the sleep at
-            # the down-detection threshold. A future larger refactor is to run
+            # down_mult refresh periods. A future larger refactor is to run
             # agent-down detection on its own thread.
+            # Use the effective refresh period: agent_refresh_rate is -1 in
+            # auto mode, which would always give the 30 s floor.
             down_mult = max(self.mgr.agent_down_multiplier, 1.5)
-            candidates.append(int(down_mult * self.mgr.agent_refresh_rate))
-        sleep_interval = max(30, min(candidates))
+            refresh_rate = self.mgr.http_server.agent.compute_agents_refrsh_rate()
+            candidates.append(int(down_mult * refresh_rate))
+        if self._daemon_retry_requested:
+            sleep_interval = DAEMON_RETRY_INTERVAL_SECONDS
+        else:
+            sleep_interval = max(30, min(candidates))
+
         self.log.debug('Sleeping for %d seconds', sleep_interval)
         self.mgr.event.wait(sleep_interval)
         self.mgr.event.clear()
@@ -586,6 +633,13 @@ class CephadmServe:
         return f'rgw-smb.{daemon_id}'
 
     def _service_reference_name(self, service_type: str, daemon_id: str) -> str:
+        if service_type == 'nfs-ganesha':
+            # NFS-Ganesha registers itself in the service map (CEPH block
+            # with register_service = true and nodeid = <cephadm daemon id>
+            # in ganesha.conf) as type 'nfs-ganesha' with id 'nfs.<nodeid>',
+            # which is already the cephadm daemon name.
+            return daemon_id
+
         if service_type not in ['rbd-mirror', 'cephfs-mirror', 'rgw', 'rgw-nfs', 'rgw-smb']:
             name = f'{service_type}.{daemon_id}'
             return name
@@ -672,14 +726,17 @@ class CephadmServe:
         # end up stuck between wanting metadata to be up to date to apply specs
         # and needing to apply the agent spec to get up to date metadata
         if self.mgr.use_agent and not self.mgr.cache.all_host_metadata_up_to_date():
-            self.log.info('Metadata not up to date on all hosts. Skipping non agent specs')
-            try:
-                specs.append(self.mgr.spec_store['agent'].spec)
-            except Exception as e:
-                self.log.debug(f'Failed to find agent spec: {e}')
-                self.mgr.agent_helpers._apply_agent()
+            self.mgr.agent_helpers.report_use_agent_waiting()
+            agent_spec = self.mgr.spec_store.active_specs.get('agent')
+            if agent_spec is None:
+                # A missing or deleted agent spec is (re)created by
+                # _handle_use_agent_setting(); a deleted one is never applied.
+                self.log.debug('No active agent spec')
+                self.mgr.agent_helpers._handle_use_agent_setting()
                 return r
+            specs.append(agent_spec)
         else:
+            self.mgr.agent_helpers.report_use_agent_waiting()
             _specs: List[ServiceSpec] = []
             for sn, spec in self.mgr.spec_store.active_specs.items():
                 _specs.append(spec)
@@ -690,11 +747,20 @@ class CephadmServe:
         for name in ['CEPHADM_APPLY_SPEC_FAIL', 'CEPHADM_DAEMON_PLACE_FAIL']:
             self.mgr.remove_health_warning(name)
         self.mgr.apply_spec_fails = []
+        self._applied_spec_snapshots = {}
+        self._incomplete_specs = set()
         for spec in specs:
+            # snapshot the exact revision being applied *before* applying it,
+            # so a spec replaced or mutated in the meantime is not recorded.
+            snapshot = spec_snapshot(spec)
+            self.mgr.spec_store.applying = {spec.service_name(): snapshot}
             try:
                 if self._apply_service(spec):
                     r = True
+                if spec.service_name() not in self._incomplete_specs:
+                    self._applied_spec_snapshots[spec.service_name()] = snapshot
             except Exception as e:
+                self._mark_spec_incomplete(spec.service_name())
                 msg = f'Failed to apply {spec.service_name()} spec {spec}: {str(e)}'
                 self.log.exception(msg)
                 self.mgr.events.for_service(spec, 'ERROR', 'Failed to apply: ' + str(e))
@@ -706,9 +772,42 @@ class CephadmServe:
                                             f"Failed to apply {len(self.mgr.apply_spec_fails)} service(s): {','.join(x[0] for x in self.mgr.apply_spec_fails)}",
                                             len(self.mgr.apply_spec_fails),
                                             warnings)
+        self.mgr.spec_store.applying = {}
         self.mgr.update_watched_hosts()
         self.mgr.tuned_profile_utils._write_all_tuned_profiles()
         return r
+
+    def _mark_spec_incomplete(self, service_name: str) -> None:
+        """The current serve loop pass did not fully apply *service_name*."""
+        self._incomplete_specs.add(service_name)
+
+    def _record_last_working_specs(self) -> None:
+        """Record the specs whose apply did not fail in this serve loop pass.
+
+        Runs after _check_daemons(), on a pass where _apply_all_services()
+        made no changes. A spec is recorded unless its apply failed (or was
+        skipped) in this pass, or it was replaced or modified while it was
+        being applied.
+        """
+        for name, snapshot in self._applied_spec_snapshots.items():
+            if name in self._incomplete_specs:
+                continue
+            for daemon, failed_at in self.mgr.spec_store.start_failed_daemons(name).items():
+                # a daemon that failed to start is running again, or is gone from
+                # every host, as seen by host refreshes after the failure (not a
+                # stale cache entry)
+                dd = self.mgr.cache.get_daemon(daemon) if self.mgr.cache.has_daemon(daemon) else None
+                if dd and dd.status != DaemonDescriptionStatus.running:
+                    continue
+                hosts = [dd.hostname or ''] if dd else self.mgr.cache.get_hosts()
+                refreshed = [self.mgr.cache.last_daemon_update.get(h) for h in hosts]
+                if all(t and t > failed_at for t in refreshed):
+                    self.mgr.spec_store.clear_start_failed(name, daemon)
+            current = self.mgr.spec_store.active_specs.get(name)
+            if current is None or spec_snapshot(current) != snapshot:
+                continue
+            self.mgr.spec_store.mark_last_working_spec(name, snapshot)
+        self._applied_spec_snapshots = {}
 
     def _apply_service_config(self, spec: ServiceSpec) -> None:
         if spec.config:
@@ -742,6 +841,9 @@ class CephadmServe:
                         self.log.warning(msg)
                         options_failed_to_set.append(msg)
 
+            if invalid_config_options or options_failed_to_set:
+                # the spec's config was not (fully) applied
+                self._mark_spec_incomplete(spec.service_name())
             if invalid_config_options:
                 self.mgr.set_health_warning('CEPHADM_INVALID_CONFIG_OPTION', f'Ignoring {len(invalid_config_options)} invalid config option(s)', len(
                     invalid_config_options), invalid_config_options)
@@ -814,6 +916,8 @@ class CephadmServe:
         rc, out, err = self.mgr.mon_command(zone_update_cmd)
         rgw_spec.update_endpoints = (rc != 0)  # keep trying on failure
         if rc != 0:
+            # zone endpoints not updated: don't record this spec as last-success
+            self._mark_spec_incomplete(rgw_spec.service_name())
             self.log.error(f'Error when trying to update rgw zone: {err}')
             self.mgr.set_health_warning('CEPHADM_RGW', 'Cannot update rgw endpoints, error: {err}', 1,
                                         [f'Cannot update rgw endpoints for daemon {rgw_spec.service_name()}, error: {err}'])
@@ -832,9 +936,11 @@ class CephadmServe:
         service_name = spec.service_name()
         if spec.unmanaged:
             self.log.debug('Skipping unmanaged service %s' % service_name)
+            self._mark_spec_incomplete(service_name)
             return False
         if spec.preview_only:
             self.log.debug('Skipping preview_only service %s' % service_name)
+            self._mark_spec_incomplete(service_name)
             return False
         self.log.debug('Applying service %s spec' % service_name)
 
@@ -845,6 +951,7 @@ class CephadmServe:
             except Exception:
                 self.log.info(
                     'Delaying applying agent spec until cephadm endpoint root cert created')
+                self._mark_spec_incomplete(service_name)
                 return False
 
         self._apply_service_config(spec)
@@ -985,6 +1092,7 @@ class CephadmServe:
                                         f"Failed to apply {len(self.mgr.apply_spec_fails)} service(s): {','.join(x[0] for x in self.mgr.apply_spec_fails)}",
                                         len(self.mgr.apply_spec_fails),
                                         warnings)
+            self._mark_spec_incomplete(service_name)
             return False
 
         r = None
@@ -993,6 +1101,7 @@ class CephadmServe:
         final_count = len(daemons) + len(slots_to_add) - len(daemons_to_remove)
         if service_type in ['mon', 'mgr'] and final_count < 1:
             self.log.debug('cannot scale mon|mgr below 1)')
+            self._mark_spec_incomplete(service_name)
             return False
 
         # progress
@@ -1144,6 +1253,7 @@ class CephadmServe:
                 self.mgr.cache.append_tmp_daemon(slot.hostname, sd)
 
             if daemon_place_fails:
+                self._mark_spec_incomplete(service_name)
                 self.mgr.set_health_warning('CEPHADM_DAEMON_PLACE_FAIL', f'Failed to place {len(daemon_place_fails)} daemon(s)', len(
                     daemon_place_fails), daemon_place_fails)
 
@@ -1213,6 +1323,12 @@ class CephadmServe:
         self.log.debug('_check_daemons')
         daemons = self.mgr.cache.get_daemons()
         daemons_post: Dict[str, List[orchestrator.DaemonDescription]] = defaultdict(list)
+        nvmeof_redeploy_groups: Set[Tuple[str, str]] = set()
+        # group the snapshot by service once, instead of scanning every daemon
+        # via get_daemons_by_service() for each daemon in the loop below
+        daemons_by_service: Dict[str, List[orchestrator.DaemonDescription]] = defaultdict(list)
+        for d in daemons:
+            daemons_by_service[d.service_name()].append(d)
         for dd in daemons:
             # orphan?
             spec = self.mgr.spec_store.active_specs.get(dd.service_name(), None)
@@ -1254,7 +1370,7 @@ class CephadmServe:
             svc_type = daemon_type_to_service(dd.daemon_type)
             svc_obj = service_registry.get_service(svc_type)
             if svc_obj.get_active_daemon(
-               self.mgr.cache.get_daemons_by_service(dd.service_name())).daemon_id == dd.daemon_id:
+               daemons_by_service[dd.service_name()]).daemon_id == dd.daemon_id:
                 dd.is_active = True
             else:
                 dd.is_active = False
@@ -1267,6 +1383,12 @@ class CephadmServe:
             action = scheduled_action = (
                 self.mgr.cache.get_scheduled_daemon_action(
                     dd.hostname, dd.name()
+                )
+            )
+            scheduled_action_force = (
+                self.mgr.cache.get_scheduled_daemon_action_force(
+                    dd.hostname,
+                    dd.name(),
                 )
             )
             skip_restart_for_reconfig = False
@@ -1370,6 +1492,50 @@ class CephadmServe:
                             action, dd.name(), r.stderr,
                         )
                         continue
+                nvmeof_redeploy_group = None
+                nvmeof_gateway_disabled = False
+                retry_soon = False
+                nvmeof_service: Optional[NvmeofService] = None
+
+                if (
+                    dd.daemon_type == 'nvmeof'
+                    and (
+                        action == 'redeploy'
+                        or (
+                            action == 'reconfig'
+                            and not skip_restart_for_reconfig
+                        )
+                    )
+                ):
+                    forced_redeploy = (
+                        scheduled_action == 'redeploy'
+                        and scheduled_action_force
+                    )
+
+                    nvmeof_service = cast(NvmeofService, svc_obj)
+
+                    (
+                        r,
+                        nvmeof_redeploy_group,
+                        nvmeof_gateway_disabled,
+                        retry_soon,
+                    ) = nvmeof_service.ok_to_redeploy(
+                        dd,
+                        nvmeof_redeploy_groups,
+                        force=forced_redeploy,
+                    )
+
+                    if r.retval:
+                        self.log.info(
+                            'Delaying %s of %s: %s',
+                            action,
+                            dd.name(),
+                            r.stderr,
+                        )
+                        if retry_soon:
+                            self._daemon_retry_requested = True
+                        continue
+
                 try:
                     daemon_spec = CephadmDaemonDeploySpec.from_daemon_description(dd)
                     reconfig_extras: dict[str, Any] = {}
@@ -1377,18 +1543,54 @@ class CephadmServe:
                         reconfig_extras['skip_restart_for_reconfig'] = True
                     if send_signal_to_daemon:
                         reconfig_extras['send_signal_to_daemon'] = send_signal_to_daemon
-                    self.mgr._daemon_action(daemon_spec, action=action, **reconfig_extras)
-                    if self.mgr.cache.rm_scheduled_daemon_action(dd.hostname, dd.name()):
+                    self.mgr._daemon_action(
+                        daemon_spec,
+                        action=action,
+                        **reconfig_extras,
+                    )
+                    # The daemon action itself completed successfully, so we record the
+                    # NVMe-oF group as handled for this serve iteration.
+                    if nvmeof_redeploy_group is not None:
+                        nvmeof_redeploy_groups.add(nvmeof_redeploy_group)
+
+                    # The requested daemon action completed successfully. Clear it before
+                    # any NVMe-oF post-action handling so an enable failure does not cause
+                    # the daemon to be redeployed again in the next serve iteration.
+                    if self.mgr.cache.rm_scheduled_daemon_action(
+                        dd.hostname, dd.name()
+                    ):
                         self.mgr.cache.save_host(dd.hostname)
+
+                    if nvmeof_gateway_disabled:
+                        assert nvmeof_service is not None
+
+                        enable_result = nvmeof_service.enable_gateway(dd)
+
+                        if enable_result.retval:
+                            spec = nvmeof_service._get_gateway_spec(dd)
+                            assert spec is not None
+
+                            gw_id = nvmeof_service._gateway_id(dd)
+
+                            raise OrchestratorError(
+                                f'Failed to re-enable NVMe-oF gateway {dd.name()} '
+                                f'after {action}: {enable_result.stderr}. '
+                                f'Gateway {gw_id} remains administratively disabled. '
+                                f'You can enable it manually by running: '
+                                f'ceph nvme-gw enable {gw_id} {spec.pool} {spec.group}'
+                            )
+
                 except OrchestratorError as e:
                     self.log.exception(e)
                     self.mgr.events.from_orch_error(e)
+                    self._mark_spec_incomplete(dd.service_name())
                     if dd.daemon_type in daemons_post:
                         del daemons_post[dd.daemon_type]
                     # continue...
                 except Exception as e:
                     self.log.exception(e)
                     self.mgr.events.for_daemon_from_exception(dd.name(), e)
+                    self._mark_spec_incomplete(dd.service_name())
                     if dd.daemon_type in daemons_post:
                         del daemons_post[dd.daemon_type]
                     # continue...
@@ -1618,6 +1820,13 @@ class CephadmServe:
                 if self.mgr.log_deploy_configuration:
                     daemon_params['log_deploy_configuration'] = True
 
+                # crash daemon ids use the short hostname while the cephx key
+                # is client.crash.<inventory host>: pass the auth entity
+                # explicitly so the deployed unit authenticates as the key
+                # even when the two names differ.
+                if daemon_spec.daemon_type == 'crash':
+                    daemon_params['auth_entity'] = daemon_spec.entity_name()
+
                 daemon_spec, extra_container_args, extra_entrypoint_args = self._setup_extra_deployment_args(daemon_spec, daemon_params)
                 init_containers = self._setup_init_containers(daemon_spec, daemon_params)
 
@@ -1627,8 +1836,9 @@ class CephadmServe:
                         daemon_spec.final_config.update(
                             {'custom_config_files': [c.to_json() for c in configs]})
 
-                if self.mgr.cache.host_needs_registry_login(daemon_spec.host) and self.mgr.registry_url:
-                    await self._registry_login(daemon_spec.host, json.loads(str(self.mgr.get_store('registry_credentials'))))
+                registry_credentials = self.mgr.get_store('registry_credentials')
+                if self.mgr.cache.host_needs_registry_login(daemon_spec.host) and registry_credentials:
+                    await self._registry_login(daemon_spec.host, json.loads(registry_credentials))
 
                 self.log.info('%s daemon %s on %s' % (
                     'Reconfiguring' if reconfig else 'Deploying',
@@ -1681,12 +1891,16 @@ class CephadmServe:
                     # deployment failed the daemon is present and we should handle
                     # this as if the deploy command "succeeded" and mark the daemon
                     # as failed later when we fetch its status
-                    self.mgr.log.error(f'Deployment of {daemon_spec.name()} failed during "systemctl start" command')
+                    self.mgr.log.error(
+                        f'[{daemon_spec.host}] Deployment of {daemon_spec.name()} '
+                        f'failed during "systemctl start" command')
+                    self.mgr.spec_store.mark_start_failed(daemon_spec.service_name, daemon_spec.name())
                 elif code:
                     # some other failure earlier in the deploy process. Just raise an exception
                     # the same as we would in _run_cephadm on a nonzero rc
                     raise OrchestratorError(
-                        f'cephadm exited with an error code: {code}, stderr: {err}')
+                        f'cephadm exited with an error code: {code} on host '
+                        f'{daemon_spec.host}, stderr: {err}')
 
                 # refresh daemon state?  (ceph daemon reconfig does not need it)
                 if not reconfig or daemon_spec.daemon_type not in CEPH_TYPES:
@@ -1830,6 +2044,7 @@ class CephadmServe:
             if not code:
                 # remove item from cache
                 self.mgr.cache.rm_daemon(host, name)
+                self.mgr.spec_store.clear_start_failed(dd.service_name(), name)
             self.mgr.cache.invalidate_host_daemons(host)
 
             if not no_post_remove:
@@ -1854,11 +2069,14 @@ class CephadmServe:
                                 image: Optional[str] = "",
                                 log_output: Optional[bool] = True,
                                 use_current_daemon_image: bool = False,
+                                timeout: Optional[int] = None,
                                 ) -> Any:
         try:
             out, err, code = await self._run_cephadm(
                 host, entity, command, args, no_fsid=no_fsid, error_ok=error_ok,
-                image=image, log_output=log_output, use_current_daemon_image=use_current_daemon_image)
+                image=image, log_output=log_output,
+                use_current_daemon_image=use_current_daemon_image,
+                timeout=timeout)
             if code:
                 raise OrchestratorError(f'host {host} `cephadm {command}` returned {code}: {err}')
         except Exception as e:
@@ -1893,10 +2111,33 @@ class CephadmServe:
         :env_vars: in format -> [KEY=VALUE, ..]
         """
 
-        await self.mgr.ssh._remote_connection(host, addr)
+        # 'check-host' is logged with how long each step took, as is any
+        # call that had to copy the cephadm binary: adding a host does both,
+        # and adding many hosts at once is slow.
+        command_name = command if isinstance(command, str) else ' '.join(command)
+        log_timing = command_name == 'check-host'
+        timer = _PhaseTimer()
 
-        self.log.debug(f"_run_cephadm : command = {command}")
-        self.log.debug(f"_run_cephadm : args = {args}")
+        def _log_timing(failure: str = '') -> None:
+            if log_timing:
+                self.log.info(
+                    f'{command_name} on {host}'
+                    + (f' ({addr})' if addr else '')
+                    + (f' ({failure})' if failure else '')
+                    + f' took {timer.summary()}')
+
+        try:
+            await self.mgr.ssh._remote_connection(host, addr)
+        except asyncio.CancelledError:
+            _log_timing('cancelled')
+            raise
+        except Exception:
+            _log_timing('failed')
+            raise
+        timer.mark('connect')
+
+        self.log.debug(f"[{host}] _run_cephadm : command = {command}")
+        self.log.debug(f"[{host}] _run_cephadm : args = {args}")
 
         bypass_image = ('agent')
 
@@ -1962,16 +2203,16 @@ class CephadmServe:
         final_args += args
 
         # exec
-        self.log.debug('args: %s' % (' '.join(final_args)))
+        self.log.debug('[%s] args: %s' % (host, ' '.join(final_args)))
         if self.mgr.mode == 'root':
             # agent has cephadm binary as an extra file which is
             # therefore passed over stdin. Even for debug logs it's too much
             if stdin and 'agent' not in str(entity):
                 if isinstance(stdin, bytes):
-                    self.log.debug('stdin: <binary len %d>', len(stdin))
+                    self.log.debug('[%s] stdin: <binary len %d>', host, len(stdin))
                 else:
                     if self.mgr.log_deploy_configuration:
-                        self.log.debug('stdin: %s', stdin)
+                        self.log.debug('[%s] stdin: %s', host, stdin)
 
             # If SSH hardening is enabled, call invoker directly without which python
             if self.mgr.sudo_hardening and self.mgr.invoker_path:
@@ -1990,6 +2231,7 @@ class CephadmServe:
             try:
                 out, err, code = await self.mgr.ssh._execute_command(
                     host, cmd, stdin=stdin, addr=addr)
+                timer.mark(command_name)
                 if code == 2 or code == 127 or 'command not found' in err:
                     # Use invoker to check file existence when SSH hardening is enabled
                     if self.mgr.sudo_hardening and self.mgr.invoker_path:
@@ -2004,18 +2246,29 @@ class CephadmServe:
                         )
                     out_ls, err_ls, code_ls = await self.mgr.ssh._execute_command(host, check_cmd, addr=addr,
                                                                                   log_command=log_output)
+                    timer.mark('binary check')
                     if code_ls == 2:
+                        log_timing = True
                         await self._deploy_cephadm_binary(host, addr)
+                        timer.mark('binary copy')
                         out, err, code = await self.mgr.ssh._execute_command(
                             host, cmd, stdin=stdin, addr=addr)
+                        timer.mark(command_name)
                         # if there is an agent on this host, make sure it is using the most recent
                         # version of cephadm binary
                         if host in self.mgr.inventory:
                             for agent in self.mgr.cache.get_daemons_by_type('agent', host):
                                 self.mgr._schedule_daemon_action(agent.name(), 'redeploy')
 
+            except asyncio.CancelledError:
+                _log_timing('cancelled')
+                raise
             except Exception as e:
-                await self.mgr.ssh._reset_con(host)
+                # No reset of the host's connection here: _execute_command()
+                # closes the connection a command failed on, and
+                # _remote_connection() replaces a closed one. The cached
+                # connection may be in use by other commands for the host.
+                _log_timing('failed')
                 if error_ok:
                     return [], [str(e)], 1
                 raise
@@ -2032,42 +2285,50 @@ class CephadmServe:
                     cmd = ssh.RemoteCommand(CEPHADM_EXE, final_args)
                 out, err, code = await self.mgr.ssh._execute_command(
                     host, cmd, stdin=stdin, addr=addr)
+                timer.mark(command_name)
+            except asyncio.CancelledError:
+                _log_timing('cancelled')
+                raise
             except Exception as e:
-                await self.mgr.ssh._reset_con(host)
+                # see the 'root' mode case above
+                _log_timing('failed')
                 if error_ok:
                     return [], [str(e)], 1
                 raise
         else:
             assert False, 'unsupported mode'
+        _log_timing(f'exit code {code}' if code else '')
 
         if log_output:
-            self.log.debug(f'code: {code}')
+            self.log.debug(f'[{host}] code: {code}')
             if out:
-                self.log.debug(f'out: {out}')
+                self.log.debug(f'[{host}] out: {out}')
             if err:
-                self.log.debug(f'err: {err}')
+                self.log.debug(f'[{host}] err: {err}')
         if code and not error_ok:
             raise OrchestratorError(
-                f'cephadm exited with an error code: {code}, stderr: {err}')
+                f'cephadm exited with an error code: {code} on host {host}, '
+                f'stderr: {err}')
         return [out], [err], code
 
-    async def _get_container_image_info(self, image_name: str) -> ContainerInspectInfo:
-        # pick a random host...
-        host = None
-        for host_name in self.mgr.inventory.keys():
-            host = host_name
-            break
+    async def _get_container_image_info(
+            self, image_name: str,
+            host: Optional[str] = None,
+            timeout: Optional[int] = None) -> ContainerInspectInfo:
+        if host is None:
+            host = self.mgr._any_inventory_host()
         if not host:
             raise OrchestratorError('no hosts defined')
-        if self.mgr.cache.host_needs_registry_login(host) and self.mgr.registry_url:
-            await self._registry_login(host, json.loads(str(self.mgr.get_store('registry_credentials'))))
+        registry_credentials = self.mgr.get_store('registry_credentials')
+        if self.mgr.cache.host_needs_registry_login(host) and registry_credentials:
+            await self._registry_login(host, json.loads(registry_credentials))
 
         j = None
         if not self.mgr.use_repo_digest:
             try:
                 j = await self._run_cephadm_json(host, '', 'inspect-image', [],
                                                  image=image_name, no_fsid=True,
-                                                 error_ok=True)
+                                                 error_ok=True, timeout=timeout)
             except OrchestratorError:
                 pass
 
@@ -2077,7 +2338,8 @@ class CephadmServe:
                 pullargs.append("--insecure")
 
             j = await self._run_cephadm_json(host, '', 'pull', pullargs,
-                                             image=image_name, no_fsid=True)
+                                             image=image_name, no_fsid=True,
+                                             timeout=timeout)
         r = ContainerInspectInfo(
             j['image_id'],
             j.get('ceph_version'),

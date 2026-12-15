@@ -441,6 +441,12 @@ public:
    * @param ss Filled in with ane explanation of failure, if any
    */
   int check_cluster_features(uint64_t features, std::stringstream &ss);
+  /**
+   * The connected clients, MDSs and mgrs that lack any of the given
+   * features, counted by their features and, for this mon's own sessions,
+   * named; "" if none does
+   */
+  std::string clients_lacking_features(uint64_t features) const;
   // @param req an optional op request, if the osdmaps are replies to it. so
   //            @c Monitor::send_reply() can mark_event with it.
   void send_incremental(epoch_t first, MonSession *session, bool onetime,
@@ -910,7 +916,8 @@ public:
   tl::expected<void, ErrorNMessage>
    enable_pool_ec_optimizations(pg_pool_t &pool, bool enable,
                                 bool yes_i_really_mean_it);
-  void maybe_enable_pool_split_ops(pg_pool_t &p);
+  void maybe_enable_pool_split_ops(pg_pool_t& p,
+                                   ceph_release_t require_osd_release);
   int prepare_command_pool_set(const cmdmap_t& cmdmap,
                                std::stringstream& ss);
   int prepare_command_pool_set_num_zones(const cmdmap_t& cmdmap,
