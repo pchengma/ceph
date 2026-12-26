@@ -525,6 +525,9 @@ void CInode::pop_and_apply_projected_inode(const MutationRef& mut)
 void CInode::pop_and_dirty_projected_inode(LogSegmentRef const& ls, const MutationRef& mut)
 {
   ceph_assert(!projected_nodes.empty());
+
+  bool bal_rank_mask_updated = get_bal_rank_mask_from_xattrs(true) != get_bal_rank_mask_from_xattrs(false);
+
   auto front = std::move(projected_nodes.front());
   dout(15) << __func__ << " v" << front.inode->version << dendl;
 
@@ -550,7 +553,7 @@ void CInode::pop_and_dirty_projected_inode(LogSegmentRef const& ls, const Mutati
   if (get_inode()->is_backtrace_updated())
     mark_dirty_parent(ls, pool_updated);
 
-  if (pin_updated)
+  if (pin_updated || bal_rank_mask_updated)
     maybe_export_pin(true);
 }
 
@@ -1544,7 +1547,7 @@ void CInode::store_backtrace(CInodeCommitOperations &op, int op_prio,
   _store_backtrace(op.ops_vec, op.bt, op_prio, ignore_old_pools);
 }
 
-void CInode::_stored_backtrace(int r, version_t v, Context *fin)
+int CInode::_stored_backtrace(int r, version_t v, Context *fin)
 {
   if (r == -ENOENT) {
     const int64_t pool = get_backtrace_pool();
@@ -1572,7 +1575,7 @@ void CInode::_stored_backtrace(int r, version_t v, Context *fin)
     mdcache->mds->handle_write_error(r);
     if (fin)
       fin->complete(r);
-    return;
+    return r;
   }
 
   dout(10) << __func__ << " v " << v <<  dendl;
@@ -1582,6 +1585,45 @@ void CInode::_stored_backtrace(int r, version_t v, Context *fin)
     clear_dirty_parent();
   if (fin)
     fin->complete(0);
+  return 0;
+}
+
+/*
+ * LogSegment::try_to_expire() writes the backtrace to the old pools apart
+ * from the one in the inode's own pool.  Such a write only drops its pin:
+ * dirty parent is cleared by the write to the inode's own pool, which may
+ * still be in flight, and scrub passes a missing backtrace there only while
+ * the inode is dirty parent.  Like _stored_backtrace(), returns 0 for an
+ * ENOENT from a deleted pool, else r.
+ */
+int CInode::_stored_old_pool_backtrace(int r, int64_t pool)
+{
+  if (r == -ENOENT) {
+    bool exists = mdcache->mds->objecter->with_osdmap(
+        [pool](const OSDMap &osd_map) {
+          return osd_map.have_pg_pool(pool);
+        });
+    if (!exists) {
+      dout(4) << __func__ << " got ENOENT: old pool " << pool
+	      << " was deleted beneath us!" << dendl;
+      r = 0;
+    }
+  }
+
+  if (r < 0) {
+    dout(1) << "store backtrace in old pool " << pool << " error " << r
+	    << dendl;
+    mdcache->mds->clog->error() << "failed to store backtrace on ino "
+				<< ino() << " object"
+				<< ", pool " << pool
+				<< ", errno " << r;
+    mdcache->mds->handle_write_error(r);
+    return r;
+  }
+
+  dout(10) << __func__ << " pool " << pool << dendl;
+  auth_unpin(this);
+  return 0;
 }
 
 void CInode::fetch_backtrace(Context *fin, bufferlist *backtrace)
@@ -2192,6 +2234,8 @@ void CInode::encode_lock_ixattr(bufferlist& bl)
 
 void CInode::decode_lock_ixattr(bufferlist::const_iterator& p)
 {
+  std::string prev_bal_rank_mask = get_bal_rank_mask_from_xattrs(false);
+
   ceph_assert(!is_auth());
   auto _inode = allocate_inode(*get_inode());
   DECODE_START(2, p);
@@ -2206,6 +2250,9 @@ void CInode::decode_lock_ixattr(bufferlist::const_iterator& p)
   }
   DECODE_FINISH(p);
   reset_inode(std::move(_inode));
+
+  std::string bal_rank_mask = get_bal_rank_mask_from_xattrs(false);
+  maybe_export_pin(prev_bal_rank_mask != bal_rank_mask);
 }
 
 void CInode::encode_lock_isnap(bufferlist& bl)
@@ -5616,6 +5663,8 @@ void CInode::queue_export_pin(mds_rank_t export_pin)
     target = export_pin;
   else if (export_pin == MDS_RANK_EPHEMERAL_RAND)
     target = mdcache->hash_into_rank_bucket(ino());
+  else if (export_pin == MDS_RANK_MASK)
+    target = MDS_RANK_MASK;
   else
     target = MDS_RANK_NONE;
 
@@ -5670,8 +5719,14 @@ void CInode::maybe_export_pin(bool update)
   dout(15) << __func__ << " update=" << update << " " << *this << dendl;
 
   mds_rank_t export_pin = get_export_pin(false);
-  if (export_pin == MDS_RANK_NONE && !update)
-    return;
+  if (export_pin == MDS_RANK_NONE) {
+    if (has_bal_rank_mask()) {
+      // no pin of its own: the mask makes it an aux subtree
+      export_pin = MDS_RANK_MASK;
+    } else if (!update) {
+      return;
+    }
+  }
 
   check_pin_policy(export_pin);
   queue_export_pin(export_pin);
@@ -5768,6 +5823,64 @@ void CInode::setxattr_ephemeral_dist(bool val)
   _get_projected_inode()->set_ephemeral_distributed_pin(val);
 }
 
+std::string CInode::get_bal_rank_mask_from_xattrs(bool projected_node)
+{
+  const auto& pxattrs = (projected_node && !projected_nodes.empty())
+                        ? projected_nodes.front().xattrs : get_xattrs();
+  if (pxattrs) {
+    auto it = pxattrs->find("ceph.dir.bal.mask");
+    if (it != pxattrs->end()) {
+        std::string val(it->second.c_str(), it->second.length());
+        return val;
+    }
+  }
+  return "";
+}
+
+bool CInode::has_bal_rank_mask() const
+{
+  static const mempool::mds_co::string name("ceph.dir.bal.mask");
+  const auto& px = get_xattrs();
+  return px && !px->empty() && px->count(name) > 0;
+}
+
+CInode *CInode::get_rank_mask_inode(bool inherit)
+{
+  if (!mdcache->get_bal_export_pin())
+    return this;
+
+  CInode *in = this;
+  const CDir *dir = nullptr;
+
+  while (true) {
+    if (in->is_system()) {
+      break;
+    }
+
+    const CDentry *pdn = in->get_parent_dn();
+    if (!pdn) {
+      break;
+    }
+
+    if (in->get_inode()->nlink == 0) {
+      // ignore export pin for unlinked directory
+      break;
+    }
+
+    if (in->has_bal_rank_mask()) {
+      break;
+    }
+
+    if (!inherit) {
+      break;
+    }
+    dir = pdn->get_dir();
+    in = dir->inode;
+  }
+
+  return in;
+}
+
 void CInode::set_export_pin(mds_rank_t rank)
 {
   ceph_assert(is_dir());
@@ -5829,6 +5942,13 @@ mds_rank_t CInode::get_export_pin(bool inherit) const
 	r_target = MDS_RANK_EPHEMERAL_RAND;
       else
 	r_target = mdcache->hash_into_rank_bucket(in->ino());
+    }
+
+    /* The nearest policy up the tree wins: a ceph.dir.bal.mask hides the
+     * export pins of the directories above it. A pin on the directory
+     * that carries the mask was returned above and wins over the mask. */
+    if (r_target == MDS_RANK_NONE && in->has_bal_rank_mask()) {
+      break;
     }
 
     if (!inherit)

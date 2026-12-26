@@ -3141,7 +3141,7 @@ int RadosObject::list_parts(const DoutPrefixProvider* dpp, CephContext* cct,
     bool part_prefetch = false;
     ret = RGWRados::get_part_obj_state(dpp, y, store->getRados(), bucket_info, &obj_ctx,
 				       obj_m, cur_part_id, &parts_count,
-				       part_prefetch, &astate, &obj_m);
+				       nullptr, part_prefetch, &astate, &obj_m);
 
     if (ret < 0) {
       ldpp_dout_fmt(dpp, 4,
@@ -3728,6 +3728,7 @@ int RadosObject::handle_obj_expiry(const DoutPrefixProvider* dpp, optional_yield
           decode(m, attr_iter->second);
           obj_op.meta.modify_tail = true;
           obj_op.meta.flags = PUT_OBJ_CREATE;
+          obj_op.meta.apply_default_retention = false;
           obj_op.meta.category = RGWObjCategory::CloudTiered;
           obj_op.meta.delete_at = real_time();
           bufferlist blo;
@@ -3831,6 +3832,7 @@ int RadosObject::write_cloud_tier(const DoutPrefixProvider* dpp,
   set_atomic(true);
   obj_op.meta.modify_tail = true;
   obj_op.meta.flags = PUT_OBJ_CREATE;
+  obj_op.meta.apply_default_retention = false;
   obj_op.meta.category = RGWObjCategory::CloudTiered;
   obj_op.meta.delete_at = real_time();
   bufferlist blo;
@@ -4010,6 +4012,8 @@ int RadosObject::RadosReadOp::prepare(optional_yield y, const DoutPrefixProvider
   source->set_obj_size(obj_size);
   source->set_mtime(*params.lastmod);
   params.parts_count = parent_op.params.parts_count;
+  params.part_ofs = parent_op.params.part_ofs;
+  params.full_obj_size = parent_op.params.full_obj_size;
 
   return ret;
 }

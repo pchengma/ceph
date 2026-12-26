@@ -713,7 +713,6 @@ static int do_import_v2(librados::Rados &rados, int fd, librbd::Image &image,
   for (size_t i = 0; i < diff_num; i++) {
     r = do_import_diff_fd(rados, image, fd, true, 2, sparse_size);
     if (r < 0) {
-      pc.fail();
       std::cerr << "rbd: import-diff failed: " << cpp_strerror(r) << std::endl;
       return r;
     }
@@ -911,6 +910,7 @@ static int do_import(librados::Rados &rados, librbd::RBD &rbd,
   r = do_import_metadata(import_format, image, imagemetas);
   if (r < 0) {
     std::cerr << "rbd: failed to import image-meta" << std::endl;
+    image.close();
     goto err;
   }
 

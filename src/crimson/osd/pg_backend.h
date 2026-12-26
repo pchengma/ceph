@@ -425,12 +425,17 @@ public:
     ceph::os::Transaction& trans,
     osd_op_params_t& osd_op_params,
     object_stat_sum_t& delta_stats);
-  interruptible_future<> omap_remove_range(
+  using omap_remove_ertr = crimson::errorator<crimson::ct_error::enoent>;
+  using omap_remove_iertr =
+    ::crimson::interruptible::interruptible_errorator<
+      ::crimson::osd::IOInterruptCondition,
+      omap_remove_ertr>;
+  omap_remove_iertr::future<> omap_remove_range(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
     object_stat_sum_t& delta_stats);
-  interruptible_future<> omap_remove_key(
+  omap_remove_iertr::future<> omap_remove_key(
     ObjectState& os,
     const OSDOp& osd_op,
     ceph::os::Transaction& trans,
@@ -453,7 +458,8 @@ public:
     const hobject_t &obj,
     object_info_t &oi,
     const SnapSet *ss /* non-null iff head */,
-    ceph::os::Transaction& trans);
+    ceph::os::Transaction& trans,
+    pending_meta_attrs_t* pending_attrs = nullptr);
 
   /// clone from->to and clear ss attribute on to
   void clone_for_write(

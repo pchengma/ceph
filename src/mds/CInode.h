@@ -102,6 +102,9 @@ struct CInodeCommitOperations {
   inode_backtrace_t bt;
   version_t version;
   CInode *in;
+  // -1 for the write to the inode's own backtrace pool, else the old pool
+  // that this write goes to
+  int64_t old_pool = -1;
 };
 
 /**
@@ -797,7 +800,8 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   void store_backtrace(CInodeCommitOperations &op, int op_prio,
 		       bool ignore_old_pools=false);
   void store_backtrace(MDSContext *fin, int op_prio=-1);
-  void _stored_backtrace(int r, version_t v, Context *fin);
+  int _stored_backtrace(int r, version_t v, Context *fin);
+  int _stored_old_pool_backtrace(int r, int64_t pool);
   void fetch_backtrace(Context *fin, ceph::buffer::list *backtrace);
 
   void mark_dirty_parent(LogSegmentRef const& ls, bool dirty_pool=false);
@@ -1036,6 +1040,9 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
 
   charmap_md_t<mempool::mds_co::pool_allocator> const* get_charmap() const;
 
+  CInode *get_rank_mask_inode(bool inherit=true);
+  /// does this directory carry a ceph.dir.bal.mask of its own?
+  bool has_bal_rank_mask() const;
   mds_rank_t get_export_pin(bool inherit=true) const;
   void check_pin_policy(mds_rank_t target);
   void set_export_pin(mds_rank_t rank);
@@ -1053,6 +1060,7 @@ class CInode : public MDSCacheObject, public InodeStoreBase, public Counter<CIno
   double get_ephemeral_rand() const;
   void maybe_ephemeral_rand(double threshold=-1.0);
   void setxattr_ephemeral_rand(double prob=0.0);
+  std::string get_bal_rank_mask_from_xattrs(bool projected_node=false);
   bool is_ephemeral_rand() const {
     return state_test(STATE_RANDEPHEMERALPIN);
   }
