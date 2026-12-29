@@ -755,19 +755,31 @@ public:
     void rollback(const pg_log_entry_t &entry) override {
       // TODO
     }
-    void rollforward(const pg_log_entry_t &entry) override {
-      // TODO
-    }
-    void trim(const pg_log_entry_t &entry) override {
-      // TODO
-    }
-    void trim_after_remove(const pg_log_entry_t &entry) override {
-      // TODO
-    }
+    void rollforward(const pg_log_entry_t &entry) override;
+    void trim(const pg_log_entry_t &entry) override;
+    void trim_after_remove(const pg_log_entry_t &entry) override;
     void partial_write(pg_info_t *info,
                        eversion_t previous_version,
                        const pg_log_entry_t &entry
       ) override;
+
+    // the backend interface of the visitors in osd/PGLogTrimmer.h
+    PG *get_parent() {
+      return pg;
+    }
+    void trim_rollback_object(
+      const hobject_t &hoid,
+      version_t gen,
+      ceph::os::Transaction *t);
+    const ECUtil::stripe_info_t &ec_get_sinfo();
+    std::pair<gen_t, bool> omap_get_generation(const hobject_t &hoid);
+    bool remove_ec_omap_journal_entry(
+      const hobject_t &hoid,
+      const ECOmapJournalEntry &entry);
+    void omap_trim_delete_from_journal(
+      const hobject_t &hoid,
+      const version_t version);
+    bool object_exists(const ghobject_t &oid);
   };
   PGLog::LogEntryHandlerRef get_log_handler(
     ceph::os::Transaction &t) final {
@@ -927,25 +939,16 @@ public:
     peering_state.finish_split_stats(stats, t);
   }
 
+  /**
+   * Split the PG's collection: move the objects that belong to 'child'
+   * into the child's collection, together with their snap mapper keys.
+   */
   seastar::future<> split_colls(
     spg_t child,
     int split_bits,
     int seed,
     const pg_pool_t *pool,
-    ObjectStore::Transaction &t) {
-    coll_t target = coll_t(child);
-    create_pg_collection(t, child, split_bits);
-    coll_t parent_coll = coll_ref->get_cid();
-    t.split_collection(
-      parent_coll,
-      split_bits,
-      seed,
-      target);
-    init_pg_ondisk(t, child, pool);
-    return crimson::os::with_store_do_transaction(
-      shard_services.get_store(store_index),
-      coll_ref, std::move(t));
-  }
+    ObjectStore::Transaction &t);
 
   void split_into(pg_t child_pgid, Ref<PG> child, unsigned split_bits) {
     peering_state.split_into(child_pgid, &child->peering_state, split_bits);
@@ -1377,6 +1380,7 @@ private:
   template <class T>
   friend class PeeringEvent;
   friend class RepRequest;
+  friend class RecoverySubRequest;
   friend class LogMissingRequest;
   friend class LogMissingRequestReply;
   friend class PGPCTRequest;

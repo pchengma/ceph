@@ -28,6 +28,7 @@
 #include "messages/MOSDRepOpReply.h"
 
 #include "osd/OSDMap.h"
+#include "osd/PGLogTrimmer.h"
 #include "osd/osd_types_fmt.h"
 
 #include "os/Transaction.h"
@@ -1803,6 +1804,9 @@ PG::handle_rep_op_fut PG::handle_rep_op(Ref<MOSDRepOp> req)
   LOG_PREFIX(PG::handle_rep_op);
   DEBUGDPP("{}", *this, *req);
 
+  // a chunk scan in progress is of no use if it covers the object written
+  scrubber.maybe_preempt_replica_scrub(req->poid, req->version);
+
   ceph::os::Transaction txn;
   auto encoded_txn_p = req->get_middle().cbegin();
   auto encoded_txn_d = req->get_data().cbegin();
@@ -1972,6 +1976,9 @@ PG::interruptible_future<> PG::handle_rep_write_op(Ref<MOSDECSubOpWrite> m)
       return false;
     });
   }
+  // a chunk scan in progress is of no use if it covers the object written
+  scrubber.maybe_preempt_replica_scrub(m->op.soid, m->op.at_version);
+
   auto* ec_backend=dynamic_cast<crimson::osd::ECBackend*>(&get_backend());
   assert(ec_backend);
   const auto tid = m->op.tid;
@@ -2403,6 +2410,73 @@ void PG::PGLogEntryHandler::remove(const hobject_t &soid) {
   pg->remove_maybe_snapmapped_object(*t, soid);
 }
 
+void PG::PGLogEntryHandler::rollforward(const pg_log_entry_t &entry) {
+  LOG_PREFIX(PG::PGLogEntryHandler::rollforward);
+  DEBUGDPP("entry={}", *pg, entry);
+  pg_log_trim::rollforward(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim(const pg_log_entry_t &entry) {
+  pg_log_trim::trim(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim_after_remove(const pg_log_entry_t &entry) {
+  pg_log_trim::trim_after_remove(this, entry, t);
+}
+
+void PG::PGLogEntryHandler::trim_rollback_object(
+  const hobject_t &hoid,
+  version_t gen,
+  ceph::os::Transaction *t)
+{
+  LOG_PREFIX(PG::PGLogEntryHandler::trim_rollback_object);
+  ceph_assert(!hoid.is_temp());
+  DEBUGDPP("trim {} {}", *pg, hoid, gen);
+  t->remove(
+    pg->coll_ref->get_cid(),
+    ghobject_t{hoid, gen, pg->pg_whoami.shard});
+}
+
+static crimson::osd::ECBackend &get_ec_backend(PG &pg) {
+  // only the log entries of EC pools have rollback info
+  auto* ec_backend = dynamic_cast<crimson::osd::ECBackend*>(&pg.get_backend());
+  ceph_assert(ec_backend);
+  return *ec_backend;
+}
+
+const ECUtil::stripe_info_t &PG::PGLogEntryHandler::ec_get_sinfo() {
+  return get_ec_backend(*pg).ec_get_sinfo();
+}
+
+std::pair<gen_t, bool> PG::PGLogEntryHandler::omap_get_generation(
+  const hobject_t &hoid)
+{
+  return get_ec_backend(*pg).omap_get_generation(hoid);
+}
+
+bool PG::PGLogEntryHandler::remove_ec_omap_journal_entry(
+  const hobject_t &hoid,
+  const ECOmapJournalEntry &entry)
+{
+  return get_ec_backend(*pg).remove_ec_omap_journal_entry(hoid, entry);
+}
+
+void PG::PGLogEntryHandler::omap_trim_delete_from_journal(
+  const hobject_t &hoid,
+  const version_t version)
+{
+  get_ec_backend(*pg).omap_trim_delete_from_journal(hoid, version);
+}
+
+bool PG::PGLogEntryHandler::object_exists(const ghobject_t &oid) {
+  // The trimmer asks this only for an object of a lost delete in the
+  // ECOmapJournal. Crimson does not implement mark_unfound_lost (see
+  // PG::mark_unfound_lost()), so it never makes a lost delete. The
+  // handler is synchronous and cannot stat the store: when crimson
+  // supports lost deletes, it must find out first if the object exists.
+  ceph_abort_msg("crimson does not support lost deletes");
+}
+
 void PG::set_pglog_based_recovery_op(PglogBasedRecovery *op) {
   ceph_assert(!pglog_based_recovery_op);
   pglog_based_recovery_op = op;
@@ -2426,9 +2500,12 @@ void PG::C_PG_FinishRecovery::finish(int r) {
     DEBUGDPP("raced with delete or repair", pg);
     return;
   }
+  // When recovery is initiated by a repair, that flag is left on
+  peering_state.state_clear(PG_STATE_REPAIR);
   if (this == pg.recovery_finisher) {
     peering_state.purge_strays();
     pg.recovery_finisher = nullptr;
+    pg.publish_stats_to_osd();
     pg.scrubber.recovery_completed();
   } else {
     DEBUGDPP("stale recovery finsher", pg);
@@ -2539,6 +2616,85 @@ unsigned PG::get_scrub_priority()
     get_pgpool().info.opts.value_or(pool_opts_t::SCRUB_PRIORITY, (int64_t)0);
   return pool_scrub_priority > 0 ? pool_scrub_priority :
     crimson::common::local_conf().get_val<uint64_t>("osd_scrub_priority");
+}
+
+seastar::future<> PG::split_colls(
+  spg_t child,
+  int split_bits,
+  int seed,
+  const pg_pool_t *pool,
+  ObjectStore::Transaction &t)
+{
+  LOG_PREFIX(PG::split_colls);
+  using omap_iter_ret_t = ObjectStore::omap_iter_ret_t;
+  auto store = shard_services.get_store(store_index);
+  const coll_t parent_coll = coll_ref->get_cid();
+  const coll_t child_coll{child};
+  const auto parent_mapper_oid = pgid.make_snapmapper_oid();
+  const auto child_mapper_oid = child.make_snapmapper_oid();
+
+  // Each PG has a snap mapper object of its own. The split moves the
+  // clones that belong to the child, and the snap mapper keys of those
+  // clones must follow: otherwise the child is not able to trim them,
+  // while the parent is left with keys of objects it no longer holds.
+  //
+  // The keys are read from the store. So, first wait for the snap mapper
+  // updates that were already submitted to be readable. No new ones are
+  // expected: the split starts a new interval, and the client and the
+  // snap-trim operations of the previous one were interrupted.
+  co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::flush>(store, coll_ref);
+
+  const auto child_prefixes = SnapMapper::make_object_prefixes(
+    split_bits, seed, child.pool(), child.shard);
+  std::map<std::string, ceph::bufferlist> child_keys;
+  auto select = [&](std::string_view key, std::string_view value) {
+    if (SnapMapper::is_key_under_prefixes(key, child_prefixes)) {
+      ceph::bufferlist bl;
+      bl.append(value);
+      child_keys.insert_or_assign(std::string{key}, std::move(bl));
+    }
+    return omap_iter_ret_t::NEXT;
+  };
+  // No 'on_conflict' handler is used, and the keys collected are never
+  // discarded: when the store retries the read, it either continues
+  // from where the previous attempt stopped (SeaStore's btree omap), or
+  // starts over. Both are fine here: the keys are not being modified,
+  // and a key that is seen twice is entered once.
+  co_await crimson::os::with_store<
+    &crimson::os::FuturizedStore::Shard::omap_iterate>(
+      store,
+      coll_ref,
+      parent_mapper_oid,
+      ObjectStore::omap_iter_seek_t::min_lower_bound(),
+      std::move(select), 0, nullptr
+  ).handle_error(
+    crimson::ct_error::enoent::handle([] {
+      // no snap mapper object: no keys to move
+      return omap_iter_ret_t::NEXT;
+    }),
+    crimson::ct_error::assert_all("snap mapper omap_iterate error"));
+  DEBUGDPP("child {}: moving {} snap mapper keys",
+           *this, child, child_keys.size());
+
+  create_pg_collection(t, child, split_bits);
+  t.split_collection(
+    parent_coll,
+    split_bits,
+    seed,
+    child_coll);
+  init_pg_ondisk(t, child, pool);
+  t.touch(child_coll, child_mapper_oid);
+  if (!child_keys.empty()) {
+    std::set<std::string> moved;
+    for (const auto& [key, _] : child_keys) {
+      moved.insert(key);
+    }
+    t.omap_setkeys(child_coll, child_mapper_oid, child_keys);
+    t.omap_rmkeys(parent_coll, parent_mapper_oid, moved);
+  }
+  co_await crimson::os::with_store_do_transaction(
+    store, coll_ref, std::move(t));
 }
 
 void PG::add_merge_source(
